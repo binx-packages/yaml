@@ -1,0 +1,6 @@
+{
+  "name": "yaml_examples",
+  "dependencies": {
+    "yaml": ".."
+  }
+}

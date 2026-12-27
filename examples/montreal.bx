@@ -1,0 +1,65 @@
+/*
+  montreal.bx: a café's settings, read, changed and written.
+
+    cd examples && binx run montreal.bx
+*/
+
+import yaml
+
+type Database {
+  host: String
+  port: Int = 5432
+}
+
+type Config {
+  name: String
+  city: String = "Montreal"
+  cafes: List[String] = []
+  database: Database
+}
+
+let FILE = """
+  # The café's settings.
+  name: Le Petit Train   # Mile End
+
+  cafes:
+    - Saint-Viateur
+    - Old Montreal
+
+  database:
+    host: db.example.com
+    port: 5432    # PostgreSQL
+  """
+
+fn main() -> ! {
+  // Into your own type.
+  let config: Config = yaml.decode(FILE)
+  print("{config.name}, {config.city}: {config.cafes.len()} cafés, {config.database.host}")
+
+  // By paths.
+  let doc = yaml.open(FILE)
+  print(doc.at("database.port").int() ?? 0)
+  print(doc.at("cafes[-1]").text() ?? "")
+  print(doc.at("database.timeout").int() ?? 30)
+
+  // Changes keep the comments and the layout.
+  let changed = doc
+    .set("database.port", 5433)
+    .set("database.ssl", true)
+    .push("cafes", "Laval")
+    .set("taxes", {"gst": 5.0, "qst": 9.975})
+  print(changed.text())
+
+  // Writing.
+  print(yaml.encode(config))
+  print(yaml.encode({"answer": "no", "version": "1.0", "day": "2026-12-27", "note": "two\nlines\n"}))
+
+  // Mistakes say where they are, and what to write.
+  for wrong in ["name: Laval\ndatabase:\n  host: db\n  port: abc", "name: Laval\ndatabase: db\n", "name:Laval\ncity: Laval", "a: 1\n\tb: 2", "a: [1, 2\nb: 3"] {
+    let c: Config = yaml.decode(wrong) catch e {
+      print(yaml.explain(wrong, e) + "\n")
+      continue
+    }
+    print(c.name)
+  }
+}
