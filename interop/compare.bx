@@ -1,0 +1,114 @@
+/*
+  compare.bx: the BinX side of the comparison with Go (see go/main.go).
+
+    binx run compare.bx values cases.json ours.json
+        reads what Go wrote, and writes the same values for Go to read
+    binx run compare.bx damaged damaged.json
+        reads damaged texts, and shows where yaml.v3 says something else
+*/
+
+import os
+import fs
+import json
+import jsonvalue
+import yaml
+
+type Case {
+  value: String
+  texts: List[String]
+}
+
+type Verdict {
+  text: String
+  ok: Bool
+  value: String
+  error: String
+}
+
+fn styles() -> List[yaml.WriteOptions] {
+  [
+    yaml.WriteOptions(),
+    yaml.WriteOptions(flow: true),
+    yaml.WriteOptions(indent: 4, indent_lists: false, short_lists: 60),
+    yaml.WriteOptions(quote: "single", blocks: false, null_text: "~"),
+  ]
+}
+
+fn values(from: String, to: String) -> ! {
+  let cases: List[Case] = yaml.decode(fs.read(from))
+  var ours: List[Case] = []
+  var read = 0
+  var wrong = 0
+  for c in cases {
+    let wanted = jsonvalue.parse(c.value)
+    for text in c.texts {
+      read += 1
+      let got = yaml.parse(text) catch e {
+        print("{e.message}\n{text}\nis {c.value}\n==========")
+        wrong += 1
+        continue
+      }
+      if not got.equals(wanted) {
+        print("{text}\nread as {got.encode()}\nnot     {c.value}\n==========")
+        wrong += 1
+      }
+    }
+    var texts: List[String] = []
+    for style in styles() {
+      let text = yaml.write_with(wanted, style)
+      if not yaml.parse(text).equals(wanted) {
+        print("BinX doesn't read its own\n{text}\n==========")
+        wrong += 1
+      }
+      texts.push(text)
+    }
+    ours.push(Case(c.value, texts))
+  }
+  fs.write(to, json.encode(ours))
+  print("{read} texts of Go read, {wrong} wrong")
+}
+
+fn damaged(from: String) -> ! {
+  let all: List[Verdict] = yaml.decode(fs.read(from))
+  var same = 0
+  var both_refuse = 0
+  var only_go = 0
+  var only_binx = 0
+  var other = 0
+  for v in all {
+    match yaml.parse_all(v.text) {
+      ok(docs) -> {
+        let first = docs.first() ?? jsonvalue.Null
+        if not v.ok {
+          only_binx += 1
+          print("ONLY BINX reads\n{v.text}\nas {first.encode()}, yaml.v3: {v.error}\n==========")
+        } else if v.value == "" or first.equals(jsonvalue.parse(v.value)) {
+          same += 1
+        } else {
+          other += 1
+          print("OTHER VALUE\n{v.text}\nBinX    {first.encode()}\nyaml.v3 {v.value}\n==========")
+        }
+      }
+      err(e) -> {
+        if v.ok {
+          only_go += 1
+          print("ONLY YAML.V3 reads\n{v.text}\nas {v.value}, BinX: {e.message}\n==========")
+        } else {
+          both_refuse += 1
+        }
+      }
+    }
+  }
+  print("same value: {same}, both refuse: {both_refuse}, only BinX reads: {only_binx}, only yaml.v3 reads: {only_go}, other value: {other}")
+}
+
+fn main() -> ! {
+  let given = os.args()
+  if given.len() == 3 and given[0] == "values" {
+    values(given[1], given[2])
+  } else if given.len() == 2 and given[0] == "damaged" {
+    damaged(given[1])
+  } else {
+    print("usage: compare.bx values cases.json ours.json | damaged damaged.json")
+  }
+}
