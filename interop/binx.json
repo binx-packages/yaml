@@ -1,1 +1,1 @@
-{"name": "yaml_interop", "dependencies": {"yaml": "..", "jsonvalue": "github.com/binx-packages/jsonvalue@main"}}
+{"name": "yaml_interop", "dependencies": {"yaml": "..", "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0"}}

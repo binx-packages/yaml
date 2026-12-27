@@ -2,6 +2,6 @@
   "name": "yaml",
   "license": "Apache-2.0",
   "dependencies": {
-    "jsonvalue": "github.com/binx-packages/jsonvalue@main"
+    "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0"
   }
 }
