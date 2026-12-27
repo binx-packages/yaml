@@ -1,0 +1,181 @@
+/*
+  fuzz_test.bx: thousands of texts made at random from the YAML test
+  suite's cases. Nothing may stop the program, what is written must read
+  back the same, and a change must change one thing only.
+*/
+
+import fs
+import json
+import jsonvalue
+import yaml
+
+type Sample {
+  id: String
+  yaml: String
+  error: Bool
+}
+
+fn samples() -> List[Sample]! {
+  let all: List[Sample]? = json.decode(fs.read("testdata/yaml-test-suite/cases.json"))
+  all ?? []
+}
+
+// Numbers that look random and are the same at each run.
+type Dice {
+  state: Int
+  n: Int = 0
+
+  var fn roll(self, sides: Int) {
+    self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+    self.n = (self.state >> 8) % sides
+  }
+}
+
+// ================================================================ damaged texts
+
+let PIECES = ["\n", " ", "  ", "\t", "- ", ": ", "? ", "#", " #", "&a ", "*a", "!!str ", "!", "|", ">", "\"", "'", "[", "]", "\{", "\}", ",", "---", "...", "\n---\n", "%", "\\", "é", "<<: ", "|+\n", "0x", "\n  ", "~", "\r\n", "- - "]
+
+private fn damaged(text: String, seed: Int) -> String {
+  var dice = Dice(seed)
+  var bytes = text.to_bytes().to_list()
+  dice.roll(3)
+  for _ in 0..dice.n + 1 {
+    dice.roll(bytes.len() + 1)
+    let at = dice.n
+    dice.roll(4)
+    var next: List[Byte] = []
+    next.append(bytes.slice(0, at).to_bytes())
+    if dice.n == 0 {
+      // Something is missing.
+      dice.roll(6)
+      let to = at + dice.n < bytes.len() ? at + dice.n : bytes.len()
+      next.append(bytes.slice(to, bytes.len()).to_bytes())
+    } else {
+      dice.roll(PIECES.len())
+      next.append(PIECES[dice.n].to_bytes())
+      next.append(bytes.slice(at, bytes.len()).to_bytes())
+    }
+    bytes = next
+  }
+  bytes.to_bytes().to_string() ?? text
+}
+
+// Every path to a value, up to 40 of them.
+private fn paths(v: jsonvalue.Value, before: String) -> List[String] {
+  var out: List[String] = []
+  let keys = v.keys()
+  for i in 0..v.len() {
+    let step = v.is_object() ? "[\"{keys[i]}\"]" : "[{i}]"
+    if v.is_object() and (keys[i].contains("\"") or keys[i].contains("][")) {
+      continue
+    }
+    out.push(before + step)
+    for p in paths(v.items()[i], before + step) {
+      if out.len() < 40 {
+        out.push(p)
+      }
+    }
+  }
+  out
+}
+
+private fn pointer(path: String) -> String {
+  let bare = path.slice(1, path.len() - 1)
+  var out = ""
+  for part in bare.split("][") {
+    let name = part.starts_with("\"") ? part.slice(1, part.len() - 1) : part
+    out += "/" + jsonvalue.escape_pointer(name)
+  }
+  out
+}
+
+let NEW_VALUES = ['42', '"text"', '"no: way\n# x"', '["p", {"q": 1}]', '{"k": {"l": [1, 2]}, "m": null}', '[]', '""', '"one\\ntwo\\n"', '"\\n  x\\n\\n"']
+
+// What's wrong with one text, "" for nothing.
+private fn problem(text: String, seed: Int) -> String {
+  let doc = yaml.open(text) catch {
+    return ""
+  }
+  if doc.count() == 0 {
+    return ""
+  }
+  // Everything a node can say.
+  for n in [doc.root(), doc.at("a"), doc.at("[0]"), doc.at("[-1].b")] {
+    let said = "{n.kind()}{n.tag()}{n.style()}{n.comment()}{n.comment_above()}{n.source()}{n.line()}{n.column()}{n.text() ?? ""}{n.float() ?? 0.0}{n.items().len()}{n.pairs().len()}"
+    if said == "" {
+      return "a node says nothing"
+    }
+  }
+  let value = doc.value() catch {
+    return ""
+  }
+  let written = yaml.write(value)
+  let again = yaml.parse(written) catch e {
+    return "what is written isn't read: {e.message}\n{written}"
+  }
+  if again.encode() != value.encode() {
+    return "written\n{written}\nand read as {again.encode()}, not {value.encode()}"
+  }
+  if doc.tree.aliases > 0 or text.contains("<<") {
+    return ""
+  }
+
+  // A change, compared with the same change to the value.
+  var dice = Dice(seed)
+  let all = paths(value, "")
+  if all.len() == 0 {
+    return ""
+  }
+  dice.roll(all.len())
+  let path = all[dice.n]
+  dice.roll(NEW_VALUES.len())
+  let new = jsonvalue.parse(NEW_VALUES[dice.n].replace("\n", "\\n")) catch jsonvalue.Null
+  let changed = doc.set_value(path, new) catch e {
+    return "can't set {path} to {new.encode()}: {e.message}"
+  }
+  let wanted = value.set_pointer(pointer(path), new) catch jsonvalue.Null
+  let got = changed.value() catch e {
+    return "after setting {path} to {new.encode()}: {e.message}\n{changed.text()}"
+  }
+  if got.encode() != wanted.encode() {
+    return "after setting {path} to {new.encode()}, got {got.encode()}, not {wanted.encode()}\n{changed.text()}"
+  }
+
+  let less = doc.remove(path) catch e {
+    return "can't remove {path}: {e.message}"
+  }
+  let left = less.value() catch e {
+    return "after removing {path}: {e.message}\n{less.text()}"
+  }
+  let was = paths(value, "").len()
+  if was < 40 and paths(left, "").len() >= was {
+    return "removing {path} left {left.encode()}\n{less.text()}"
+  }
+
+  let marked = doc.set_comment_above(path, "one\ntwo") catch {
+    return ""
+  }
+  let same = marked.value() catch e {
+    return "after a comment above {path}: {e.message}\n{marked.text()}"
+  }
+  same.encode() == value.encode() ? "" : "a comment above {path} changed the value:\n{marked.text()}"
+}
+
+fn check(rounds: Int, seed: Int) -> ! {
+  assert_eq(samples().len(), 402)
+  var wrong: List[String] = []
+  for round in 0..rounds {
+    for s in samples() {
+      let text = round == 0 ? s.yaml : damaged(s.yaml, seed + round * 1000 + s.id.byte(0) * 7919 + s.id.byte(1) * 104729 + s.id.byte(2) * 31 + s.id.byte(3))
+      let said = problem(text, seed + round)
+      if said != "" {
+        wrong.push("{s.id}, round {round}\n{text}\n--- {said}")
+      }
+    }
+  }
+  assert(wrong.len() == 0, "{wrong.len()} wrong:\n{wrong.slice(0, wrong.len() < 12 ? wrong.len() : 12).join("\n==========\n")}")
+}
+
+fn test_damaged_texts() -> ! {
+  check(8, 1)
+}

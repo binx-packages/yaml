@@ -1,0 +1,250 @@
+/*
+  values_test.bx: what each text means, merges, duplicate keys, and the
+  settings about them.
+*/
+
+import jsonvalue
+import yaml
+
+fn json(text: String) -> String {
+  match yaml.to_json(text) {
+    ok(s) -> s
+    err(e) -> e.message
+  }
+}
+
+// With YAML 1.1's words and numbers.
+fn old(text: String) -> String {
+  match yaml.parse_with(text, yaml.Options(yaml_1_1: true)) {
+    ok(v) -> v.encode()
+    err(e) -> e.message
+  }
+}
+
+// A text through both ways of reading: as JSON text and as a tree.
+fn both(text: String, o: yaml.Options) -> String {
+  let tree = match yaml.parse_with(text, o) {
+    ok(v) -> v.encode()
+    err(e) -> e.message
+  }
+  let got: Map[String, String]! = yaml.decode_with(text, o)
+  match got {
+    ok(m) -> "{tree} {m["a"] ?? "-"}"
+    err(e) -> "{tree} / {e.message}"
+  }
+}
+
+// ================================================================ words and numbers
+
+fn test_the_core_schema() {
+  for s in ["null", "Null", "NULL", "~", ""] {
+    assert_eq(json("a: {s}"), '{"a":null}')
+  }
+  for s in ["true", "True", "TRUE"] {
+    assert_eq(json(s), "true")
+  }
+  for s in ["false", "False", "FALSE"] {
+    assert_eq(json(s), "false")
+  }
+  // Texts, all of them, also those that YAML 1.1 took for something else.
+  for s in ["no", "yes", "on", "off", "No", "y", "n", "nULL", "tRUE", "fALSE", "~~", "2026-12-27", "1:30", "1_000", "0b101", "0x", "0o", "0o8", "0xG", "1e", "1e+", "e3", ".", "..", "+", "+-1", "1.2.3", ".info", ".infx", "+.nan", "-.NaN", "-0x1F", "--1", "été", "1a", "0x{"F".repeat(300)}"] {
+    assert_eq(json("a: {s}"), '{"a":"' + s + '"}')
+  }
+}
+
+fn test_numbers() {
+  assert_eq(json("[0, -0, 12, +12, 007, -007, 1.5, .5, -.5, 5., +0.5]"), "[0,-0,12,12,7,-7,1.5,0.5,-0.5,5.0,0.5]")
+  assert_eq(json("[1e3, 1E-3, 1.e2, .5e+1, +1e3]"), "[1e3,1E-3,1.0e2,0.5e+1,1e3]")
+  assert_eq(json("[0x1F, 0xff, 0o17, 0x0]"), "[31,255,15,0]")
+  assert_eq(json("[0xFFFFFFFFFFFFFFFFFFFF, 0o7777777777777777777777777]"), "[1208925819614629174706175,37778931862957161709567]")
+  assert_eq(json("[123456789012345678901234567890, 0.1000000000000000000000001]"), "[123456789012345678901234567890,0.1000000000000000000000001]")
+}
+
+fn test_yaml_1_1() {
+  assert_eq(old("[yes, No, ON, off, Yes, yES, y, n]"), '[true,false,true,false,true,"yES","y","n"]')
+  assert_eq(old("[0644, 010, 0, 0b101, -0b11, 0b2, 1_000, 1_000.5, 1_e, 08]"), '[420,8,0,5,-3,"0b2",1000,1000.5,"1_e","08"]')
+  assert_eq(old("[1:30, -1:30, 1:30:00, 20:30:15, 1:60, 1:, 1:2x, 1:2:3:4:5:6:7:8:9, 1234567:00]"), '[90,-90,5400,73815,"1:60",{"1":null},"1:2x","1:2:3:4:5:6:7:8:9","1234567:00"]')
+  assert_eq(old("[2026-12-27, 0x1F, 1.5, abc, -, _1]".replace("-,", "a,")), '["2026-12-27",31,1.5,"abc","a","_1"]')
+  let long = "1_" + "0".repeat(300)
+  assert_eq(old(long), '"' + long + '"')
+  // The `%YAML` line doesn't change the words.
+  assert_eq(json("%YAML 1.1\n---\nno"), '"no"')
+}
+
+// ================================================================ tags
+
+fn test_tags() {
+  assert_eq(json("[!!str 1, !!int \"42\", !!float 1, !!null \"\", !!bool yes, !!bool \"false\", !!float .5]"), '["1",42,1,null,true,false,0.5]')
+  assert_eq(json("[!Ref 1, ! 2, !!binary SGVsbG8=, !!timestamp 2026-12-27]"), '["1","2","SGVsbG8=","2026-12-27"]')
+  assert_eq(json("[!!str\n&a\n 5, *a]"), '["5","5"]')
+  assert_eq(json("[!!str\n!!int 5]"), "line 2, column 1: this value has two anchors or two tags: keep one")
+  assert_eq(json("!!set \{a, b\}"), '{"a":null,"b":null}')
+  assert_eq(json("%TAG !m! tag:montreal.example,2026:\n---\n!m!city Laval"), '"Laval"')
+  assert_eq(json("a: !!int abc"), "line 1, column 10: `!!int` needs a whole number, and this is `abc`")
+  assert_eq(json("a: !!int 1.5"), "line 1, column 10: `!!int` needs a whole number, and this is `1.5`")
+  assert_eq(json("!!float x"), "line 1, column 9: `!!float` needs a number, and this is `x`")
+  assert_eq(json("!!bool x"), "line 1, column 8: `!!bool` needs `true` or `false`, and this is `x`")
+  assert_eq(json("!!null x"), "line 1, column 8: `!!null` needs `null`, `~` or nothing, and this is `x`")
+}
+
+fn test_a_tag_in_its_document_only() -> ! {
+  let doc = yaml.open("%TAG !e! tag:example.com,2026:\n---\n!e!a%21b c\n")
+  assert_eq(doc.root().tag(), "tag:example.com,2026:a!b")
+  assert_eq(yaml.open("!a%zz c").root().tag(), "!a%zz")
+  assert(json("%TAG !e! x:\n---\n!e!a b\n...\n---\n!e!a b\n").contains("isn't declared"))
+}
+
+// ================================================================ numbers that aren't
+
+fn test_non_finite() {
+  let text = "a: .inf\n"
+  let why = "line 1, column 4: `.inf` can't be read here, as JSON has no such number: put it in quotes, or read it with `yaml.open`, whose `float()` gives it (the setting is non_finite)"
+  assert_eq(both(text, yaml.Options()), "{why} / {why}")
+  assert_eq(both(text, yaml.Options(non_finite: "text")), '{"a":".inf"} .inf')
+  assert(both(text, yaml.Options(non_finite: "null")).starts_with('{"a":null} / '))
+}
+
+// ================================================================ keys
+
+fn test_keys_are_texts() {
+  assert_eq(json("1: a\ntrue: b\n~: c\n2026-12-27: d\n1.50: e"), '{"1":"a","true":"b","~":"c","2026-12-27":"d","1.50":"e"}')
+  assert_eq(json("&k a: 1\nb: &v x\n? *v\n: 2"), '{"a":1,"b":"x","x":2}')
+  assert_eq(json("? [a, b]\n: 1"), "line 1, column 3: a list or a mapping can't be a key here: use a text, or read the file with `yaml.open`, whose `pairs()` gives any key")
+}
+
+fn test_duplicate_keys() {
+  let text = "a: one\nb: x\na: two\n"
+  let why = "line 3, column 1: the key `a` is already in this mapping, on line 1: remove one of them"
+  assert_eq(both(text, yaml.Options()), "{why} / {why}")
+  assert_eq(both(text, yaml.Options(duplicates: "first")), '{"a":"one","b":"x"} one')
+  assert_eq(both(text, yaml.Options(duplicates: "last")), '{"a":"two","b":"x"} two')
+  assert_eq(json("\{a: 1, \"a\": 2\}"), "line 1, column 8: the key `a` is already in this mapping, on line 1: remove one of them")
+}
+
+fn test_many_keys_use_an_index() {
+  var rows: List[String] = []
+  for i in 0..100 {
+    rows.push("k{i}: {i}")
+  }
+  let text = rows.join("\n")
+  assert_eq(json(text + "\nk50: 1"), "line 101, column 1: the key `k50` is already in this mapping, on line 51: remove one of them")
+  let both = "a: &a\n  " + rows.join("\n  ") + "\nb:\n  <<: *a\n  k3: x\n  new: y\n"
+  match yaml.parse(both) {
+    ok(v) -> {
+      assert_eq((v.path("b") ?? jsonvalue.Null).len(), 101)
+      assert_eq((v.path("b.k3") ?? jsonvalue.Null).as_string() ?? "", "x")
+      assert_eq((v.path("b.k99") ?? jsonvalue.Null).as_int() ?? 0, 99)
+    }
+    err(e) -> assert(false, e.message)
+  }
+}
+
+// ================================================================ merges
+
+fn test_merges() {
+  let base = "a: &a \{x: 1, y: 1\}\nb: &b \{y: 2, z: 2\}\n"
+  assert_eq(json(base + "c:\n  <<: *a\n  y: 3\n"), '{"a":{"x":1,"y":1},"b":{"y":2,"z":2},"c":{"x":1,"y":3}}')
+  assert_eq(json(base + "c:\n  y: 3\n  <<: [*a, *b]\n"), '{"a":{"x":1,"y":1},"b":{"y":2,"z":2},"c":{"y":3,"x":1,"z":2}}')
+  assert_eq(json("a:\n  <<: \{x: 1\}\n"), '{"a":{"x":1}}')
+  assert_eq(json("a: &a \{x: 1\}\nb: &b \{<<: *a, y: 2\}\nc: \{<<: *b\}\n"), '{"a":{"x":1},"b":{"x":1,"y":2},"c":{"x":1,"y":2}}')
+  assert_eq(json("\"<<\": 1"), '{"<<":1}')
+  assert_eq(json("!!merge <<: \{a: 1\}"), '{"a":1}')
+  assert_eq(json("a: 1\n<<: 5"), "line 2, column 5: `<<` brings the keys of a mapping: write `<<: *name`, or `\"<<\"` in quotes for a key of that name")
+  assert_eq(json("<<: [\{a: 1\}, 5]"), "line 1, column 14: `<<` takes mappings only, and this isn't one")
+  assert_eq(json("<<: \{a: 1\}\n<<: \{b: 1\}"), "line 2, column 1: `<<` is twice in this mapping: write one, with a list: `<<: [*first, *second]`")
+  assert_eq(both("<<: \{a: q\}\n", yaml.Options(merge: false)).slice(0, 18), '{"<<":{"a":"q"}} /')
+  assert_eq(both("<<: \{a: q\}\n<<: \{b: r\}\n", yaml.Options(duplicates: "last")), '{"a":"q","b":"r"} q')
+}
+
+// ================================================================ hostile texts
+
+fn test_billion_laughs() {
+  var rows = ["a0: &a0 [lol, lol, lol, lol, lol, lol, lol, lol, lol]"]
+  for i in 1..60 {
+    let name = "*a{i - 1}"
+    rows.push("a{i}: &a{i} [{name}, {name}, {name}, {name}, {name}, {name}, {name}, {name}, {name}]")
+  }
+  let text = rows.join("\n")
+  let why = "the aliases of this document stand for more than 10000000 bytes, the limit (the setting is max_aliases)"
+  assert_eq(json(text), why)
+  assert_eq(both(text, yaml.Options()), "{why} / {why}")
+
+  // The same with merges.
+  var merges = ["a0: &a0 \{k: 1\}"]
+  for i in 1..60 {
+    let name = "*a{i - 1}"
+    merges.push("a{i}: &a{i} \{<<: [{name}, {name}, {name}, {name}, {name}, {name}, {name}, {name}, {name}]\}")
+  }
+  assert_eq(json(merges.join("\n")), why)
+  match yaml.open(merges.join("\n")) {
+    ok(d) -> {
+      assert_eq(d.at("a59.k").int() ?? 0, 1)
+      assert_eq(d.at("a59.k").comment(), "")
+      assert(not d.has("a59.missing"))
+    }
+    err(e) -> assert(false, e.message)
+  }
+
+  // Opening it is fine: nothing is copied.
+  match yaml.open(text) {
+    ok(d) -> assert_eq(d.at("a59[0][0]").kind(), "list")
+    err(e) -> assert(false, e.message)
+  }
+}
+
+fn test_aliases_that_go_deep() {
+  var rows = ["a0: &a0 [1]"]
+  for i in 1..600 {
+    rows.push("a{i}: &a{i} [*a{i - 1}]")
+  }
+  let text = rows.join("\n")
+  assert(json(text).contains("levels, more than the limit of 512 (the setting is max_depth)"), json(text))
+  // Also when the walk starts at the deep end.
+  rows = ["a0: &a0 [1]"]
+  for i in 1..50_000 {
+    rows.push("a{i}: &a{i} [*a{i - 1}]")
+  }
+  match yaml.open(rows.join("\n")) {
+    ok(d) -> match d.at("a49999").value() {
+      ok(_) -> assert(false, "read")
+      err(e) -> assert(e.message.contains("the setting is max_depth"), e.message)
+    }
+    err(e) -> assert(false, e.message)
+  }
+  match yaml.parse_with("a: &a [1, 2]\nb: [*a, *a]", yaml.Options(max_aliases: 10)) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "the aliases of this document stand for more than 10 bytes, the limit (the setting is max_aliases)")
+  }
+  match yaml.parse_with("a: &a [1, 2]\nb: [*a, *a]", yaml.Options(max_aliases: 0)) {
+    ok(v) -> assert_eq((v.pointer("/b/1/1") ?? jsonvalue.Null).as_int() ?? 0, 2)
+    err(e) -> assert(false, e.message)
+  }
+}
+
+fn test_size_and_depth() {
+  let small = yaml.Options(max_size: 10, max_depth: 3)
+  match yaml.parse_with("a: 12345678", small) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "the text is 11 bytes, more than the limit of 10 (the setting is max_size)")
+  }
+  match yaml.parse_with("[[[[]]]]", small) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "line 1, column 4: more than 3 levels inside each other (the setting is max_depth)")
+  }
+  assert_eq(json("[[[]]]"), "[[[]]]")
+  for piece in ["[", "- ", "\{a: ", "? ", "[a: ", "- - ? "] {
+    assert(json(piece.repeat(50_000)).contains("the setting is max_depth"), piece)
+  }
+}
+
+// Texts whose parts repeat must take a time that grows with their size.
+fn test_long_texts_are_read_once() {
+  let n = 20_000
+  for text in [
+    "a: " + "x ".repeat(n), "a: " + "x\n ".repeat(n), "a: \"" + "\n ".repeat(n) + "\"", "a: |\n" + "\n".repeat(n) + "  b", "a: '" + "''".repeat(n) + "'",
+    "[" + "a, ".repeat(n) + "]", "- a\n".repeat(n), "- &a b\n- *a\n".repeat(n), "- !a b\n".repeat(n), "--- a\n".repeat(n), "# c\n".repeat(n), "a: >\n" + "  b\n\n".repeat(n), "\{" + "? a, ".repeat(1) + "\}",
+    "a: \"" + "\\n".repeat(n) + "\"", "a" + ":a".repeat(n), "a: " + "#".repeat(n), "[\"a\": b, " + "\"a\":b,".repeat(n) + "]",
+  ] {
+    let _ = yaml.valid(text)
+  }
+}

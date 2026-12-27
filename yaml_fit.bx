@@ -1,0 +1,282 @@
+/*
+  yaml_fit.bx: why a document doesn't fill a type. An inner part of the
+  yaml package: use `import yaml`.
+
+  `json.decode` fills a type and gives none when it can't, without saying
+  why. A package can't see the fields of its caller's type, so this finds
+  the value at fault by trying: with another value in its place, does the
+  rest fill the type? What works there also says what was wanted.
+
+  Contents:
+    - finding the value at fault
+    - saying what's wrong with it
+    - keys the type doesn't have
+*/
+
+import jsonvalue
+import yaml_parse.{Tree}
+import yaml_values.{JsonText, Rules}
+
+// ================================================================ finding the value at fault
+
+// What to try, and what each says when it fits.
+let NUMBER = "0"
+let WORD = "\"x\""
+let YES = "true"
+let DATE = "\"2026-12-27T09:30:00-05:00\""
+let LIST = "[]"
+let MAP = "\{\}"
+let NOTHING = "null"
+
+private type Finder {
+  j: JsonText
+  t: Tree
+  fits: fn(String) -> Bool
+  // How many more bytes may be tried.
+  left: Int
+  works: Bool = false
+  // The node at fault, 0 when it isn't known, and what fits there.
+  found: Int = 0
+  wanted: String = ""
+
+  // Leaves in `works` whether `text` fills the type.
+  private var fn attempt(self, text: String) {
+    let fits = self.fits
+    self.works = fits(text)
+    self.left -= text.len() + 64
+  }
+
+  // Tries each kind of value between `before` and `after`.
+  private var fn kinds(self, before: String, after: String, id: Int) {
+    for kind in [NUMBER, WORD, YES, DATE, LIST, MAP, NOTHING] {
+      if self.left <= 0 {
+        return
+      }
+      self.attempt(before + kind + after)
+      if self.works {
+        self.found = id
+        self.wanted = kind
+        return
+      }
+    }
+  }
+
+  // Looks in the value of spot `i`, which is between `before` and `after`.
+  var fn look(self, i: Int, before: String, after: String) {
+    let id = self.j.spots[i]
+    let from = self.j.spots[i + 1]
+    let to = self.j.spots[i + 2]
+    let kind = self.t.kind(self.t.real(id))
+    if kind == yaml_parse.SCALAR {
+      self.kinds(before, after, id)
+      return
+    }
+
+    let list = kind == yaml_parse.SEQUENCE
+    let open = list ? "[" : "\{"
+    let close = list ? "]" : "\}"
+    self.attempt(before + open + close + after)
+    let alone = self.works
+    var c = i + 3
+    var start = from + 1
+    while c < self.j.spots.len() and self.j.spots[c + 1] < to and self.found == 0 and self.left > 0 {
+      let value = self.j.spots[c + 1]
+      let end = self.j.spots[c + 2]
+      if alone {
+        // Each item can be tried by itself.
+        let first = before + open + self.j.text.slice(start, value)
+        self.attempt(first + self.j.text.slice(value, end) + close + after)
+        if not self.works {
+          self.look(c, first, close + after)
+          if self.found == 0 and self.left > 0 {
+            self.found = self.j.spots[c]
+          }
+        }
+      } else {
+        self.look(c, before + self.j.text.slice(from, value), self.j.text.slice(end, to) + after)
+      }
+      while c < self.j.spots.len() and self.j.spots[c + 1] < end {
+        c += 3
+      }
+      start = end + 1
+    }
+    if self.found == 0 {
+      self.kinds(before, after, id)
+    }
+  }
+}
+
+// The failure for a document whose JSON doesn't fill the type. `most` is
+// how many bytes may be tried to find the value at fault.
+fn why[T](t: Tree, root: Int, j: JsonText, most: Int, fits: fn(String) -> Bool) -> T! {
+  var f = Finder(j, t, fits, most)
+  if j.spots.len() > 0 {
+    f.look(0, "", "")
+  }
+  let id = f.found == 0 ? root : f.found
+  let path = path_of(t, root, id)
+  let line = yaml_parse.line_of(t.s, t.start(id))
+  let column = yaml_parse.column_of(t.s, t.start(id))
+  Invalid("line {line}, column {column}: {problem(t, id, path, f.wanted)}", {"line": "{line}", "column": "{column}", "path": path})
+}
+
+// ================================================================ saying what's wrong with it
+
+private fn problem(t: Tree, id: Int, path: String, wanted: String) -> String {
+  let real = t.real(id)
+  let kind = t.kind(real)
+  let name = path == "" ? "the document" : "`{path}`"
+  let same = kind == yaml_parse.MAPPING and wanted == MAP or kind == yaml_parse.SEQUENCE and wanted == LIST
+  if kind == yaml_parse.MAPPING and (same or wanted == "" or wanted == NOTHING) {
+    let keys = keys_of(t, real)
+    let has = keys.len() == 0 ? "It has no keys" : "Its keys are {keys.join(", ")}"
+    return "{name} doesn't fit its type: a key that has no default value is missing, or several values are of another kind. {has}"
+  }
+  if same or wanted == "" {
+    return "{name} doesn't fit its type"
+  }
+
+  let m = kind == yaml_parse.SCALAR ? yaml_values.meaning(t, real, false) : yaml_values.MISFIT
+  let text = kind == yaml_parse.SCALAR ? t.text(real) : ""
+  let found = if kind == yaml_parse.MAPPING {
+    "a mapping"
+  } else if kind == yaml_parse.SEQUENCE {
+    "a list"
+  } else if m == yaml_values.NULL {
+    "empty"
+  } else {
+    "`{text}`"
+  }
+  let number = m == yaml_values.NUMBER or m == yaml_values.ODD_NUMBER
+  let old = yaml_values.plain_meaning(text, 0, text.len(), true)
+  match wanted {
+    "0" -> number ? "{name} must be a whole number that fits in 64 bits, and it is {found}" : "{name} must be a number, and it is {found}"
+    "true" -> {
+      if old == yaml_values.TRUE or old == yaml_values.FALSE {
+        return "{name} must be true or false, and `{text}` is a text in YAML 1.2: write `{old == yaml_values.TRUE}` (or read the file with the setting yaml_1_1)"
+      }
+      "{name} must be `true` or `false`, and it is {found}"
+    }
+    "[]" -> "{name} must be a list, and it is {found}: write each item on its own line, after a `- `"
+    "null" -> "{name} must be a mapping, and it is {found}"
+    "\{\}" -> "{name} must be a mapping, and it is {found}"
+    "\"x\"" -> {
+      if kind != yaml_parse.SCALAR or m == yaml_values.NULL {
+        return "{name} must be a text, and it is {found}{m == yaml_values.NULL ? ": write `\"\"` for an empty text" : ""}"
+      }
+      "{name} must be a text, and {found} isn't one: put it in quotes, `\"{text}\"`"
+    }
+    _ -> "{name} must be a date, like `2026-12-27T09:30:00-05:00`, and it is {found}"
+  }
+}
+
+private fn keys_of(t: Tree, map: Int) -> List[String] {
+  var names: List[String] = []
+  var k = t.child(map)
+  while k != 0 {
+    names.push(t.text(t.real(k)))
+    k = t.next(t.next(k))
+  }
+  names
+}
+
+// The path of node `id`, as `set` takes it; "" for the whole document.
+private fn path_of(t: Tree, from: Int, id: Int) -> String {
+  var c = t.child(t.real(from))
+  if from == id or t.kind(t.real(from)) == yaml_parse.SCALAR {
+    return ""
+  }
+  let is_map = t.kind(t.real(from)) == yaml_parse.MAPPING
+  var i = 0
+  while c != 0 {
+    let v = is_map ? t.next(c) : c
+    let step = is_map ? key_step(t.text(t.real(c))) : "[{i}]"
+    let rest = v == id ? "" : path_of(t, v, id)
+    if v == id or rest != "" {
+      return rest == "" or rest.starts_with("[") ? step + rest : "{step}.{rest}"
+    }
+    i += 1
+    c = t.next(v)
+  }
+  ""
+}
+
+// A key as a step of a path: `port`, or `["a.b"]`.
+private fn key_step(name: String) -> String {
+  let odd = name == "" or name.contains(".") or name.contains("[") or name.contains("]")
+  odd ? "[\"{name}\"]" : name
+}
+
+// ================================================================ keys the type doesn't have
+
+/*
+  Refuses a key that the type didn't take. `kept` is the type written back
+  as JSON, which has each of its fields and nothing else.
+*/
+fn check_keys(t: Tree, root: Int, id: Int, kept: jsonvalue.Value, rules: Rules) -> ! {
+  let real = t.real(id)
+  if t.kind(real) == yaml_parse.SEQUENCE {
+    let items = kept.items()
+    var c = t.child(real)
+    for item in items {
+      check_keys(t, root, c, item, rules)?
+      c = t.next(c)
+    }
+  }
+  if t.kind(real) != yaml_parse.MAPPING or not kept.is_object() {
+    return
+  }
+
+  let e = yaml_values.entries(t, real, rules)
+  for i in 0..e.names.len() {
+    let name = e.names[i]
+    match kept.get(name) {
+      some(v) -> check_keys(t, root, e.vals[i], v, rules)?
+      none -> {
+        let path = path_of(t, root, e.vals[i])
+        let near = nearest(name, kept.keys(), e.names)
+        let help = near == "" ? "the keys it takes are {kept.keys().join(", ")}" : "did you mean `{near}`?"
+        let at = t.start(e.vals[i])
+        return Invalid("line {yaml_parse.line_of(t.s, at)}: nothing takes the key `{path}`: {help}", {"line": "{yaml_parse.line_of(t.s, at)}", "path": path})
+      }
+    }
+  }
+}
+
+// The name closest to `name` that isn't used yet, "" when none is close.
+private fn nearest(name: String, names: List[String], used: List[String]) -> String {
+  var best = ""
+  // At most a third of its letters may differ, three at most, never all.
+  let third = (name.len() + 2) / 3
+  var least = name.len() < 2 ? 1 : third > 3 ? 4 : third + 1
+  for n in names {
+    let d = used.contains(n) ? least : distance(name.lower(), n.lower())
+    if d < least {
+      best = n
+      least = d
+    }
+  }
+  best
+}
+
+// How many letters to add, remove or change to get from `a` to `b`.
+private fn distance(a: String, b: String) -> Int {
+  if a.len() > 64 or b.len() > 64 {
+    return 64
+  }
+  var row: List[Int] = []
+  for j in 0..b.len() + 1 {
+    row.push(j)
+  }
+  for i in 0..a.len() {
+    var corner = row[0]
+    row[0] = i + 1
+    for j in 0..b.len() {
+      let change = corner + (a.byte(i) == b.byte(j) ? 0 : 1)
+      let other = (row[j] < row[j + 1] ? row[j] : row[j + 1]) + 1
+      corner = row[j + 1]
+      row[j + 1] = change < other ? change : other
+    }
+  }
+  row[b.len()]
+}

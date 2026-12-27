@@ -1,0 +1,117 @@
+/*
+  readme_test.bx: the README's examples, with what it says they give.
+*/
+
+import jsonvalue
+import yaml
+
+type Database {
+  host: String
+  port: Int = 5432
+}
+
+type Config {
+  name: String
+  city: String = "Montreal"
+  cafes: List[String] = []
+  database: Database
+}
+
+type Order {
+  id: Int
+  item: String = "latte"
+}
+
+type Upload {
+  max_size: Int
+}
+
+let FILE = """
+  # The café's settings.
+  name: Le Petit Train   # Mile End
+
+  cafes:
+    - Saint-Viateur
+    - Old Montreal
+
+  database:
+    host: db.example.com
+    port: 5432    # PostgreSQL
+
+  """
+
+fn message(text: String) -> String {
+  let c: Config! = yaml.decode(text)
+  match c {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn test_the_first_example() -> ! {
+  let config: Config = yaml.decode(FILE)
+  assert_eq(config.database.host, "db.example.com")
+  let text = yaml.open(FILE).set("database.port", 5433).push("cafes", "Laval").text()
+  assert_eq(text, FILE.replace("port: 5432 ", "port: 5433 ").replace("- Old Montreal", "- Old Montreal\n  - Laval"))
+}
+
+fn test_reading_into_types() -> ! {
+  let orders: List[Order] = yaml.decode_all("id: 1\n---\nid: 2\nitem: espresso\n")
+  assert_eq(orders, [Order(1), Order(2, "espresso")])
+
+  let up: Upload = yaml.decode_with("max-size: 5\n", yaml.Options(rename: {"max-size": "max_size"}))
+  assert_eq(up.max_size, 5)
+
+  assert_eq(message("name: Laval\ndatabase:\n  host: db\n  port: abc\n"), "line 4, column 9: `database.port` must be a number, and it is `abc`")
+  assert_eq(message("name: 1.0\ndatabase: \{host: db\}\n"), "line 1, column 7: `name` must be a text, and `1.0` isn't one: put it in quotes, `\"1.0\"`")
+  assert_eq(message("name:Laval\ncity: Laval\n"), "line 1, column 5: a space is missing after this `:`: a key is written `key: value`")
+  assert_eq(message("name: a\nname: b\n"), "line 2, column 1: the key `name` is already in this mapping, on line 1: remove one of them")
+}
+
+fn test_reading_into_a_tree() -> ! {
+  let v = yaml.parse("city: Montreal\ntaxes: \{gst: 5, qst: 9.975\}\n")
+  assert_eq((v.path("taxes.qst") ?? jsonvalue.Null).as_float() ?? 0.0, 9.975)
+  assert_eq(yaml.to_json("a: [1, no]"), '{"a":[1,"no"]}')
+}
+
+fn test_looking_at_parts() -> ! {
+  let doc = yaml.open(FILE)
+  assert_eq(doc.at("database.port").int() ?? 0, 5432)
+  assert_eq(doc.at("cafes[-1]").text() ?? "", "Old Montreal")
+  assert_eq(doc.at("database.timeout").int() ?? 30, 30)
+  assert_eq(doc.at("database.port").comment(), "PostgreSQL")
+  assert_eq(doc.at("database.port").line(), 10)
+  let db: Database = doc.at("database").decode()
+  assert_eq(db.port, 5432)
+}
+
+let SHOP = """
+  # Prices, before taxes.
+  prices:
+    latte: 5.25      # the large one
+    # Not on Sundays.
+    croissant: 3.50
+  open: [mon, tue]
+
+  """
+
+fn test_each_change() -> ! {
+  let doc = yaml.open(SHOP)
+  assert_eq(doc.set("prices.latte", 5.75).text(), SHOP.replace("5.25", "5.75"))
+  assert_eq(doc.set("contact.email", "hello@example.com").text(), SHOP + "contact:\n  email: hello@example.com\n")
+  assert_eq(doc.push("open", "wed").text(), SHOP.replace("tue]", "tue, wed]"))
+  assert_eq(doc.insert("open", 0, "sun").text(), SHOP.replace("[mon", "[sun, mon"))
+  assert_eq(doc.remove("prices.croissant").text(), SHOP.replace("  # Not on Sundays.\n  croissant: 3.50\n", ""))
+  assert_eq(doc.rename("prices.latte", "café au lait").text(), SHOP.replace("latte:", "café au lait:"))
+  assert_eq(doc.merge("prices", {"latte": 6, "tea": 3}).text(), SHOP.replace("5.25", "6").replace("3.50", "3.50\n  tea: 3"))
+  assert_eq(doc.set_comment("open", "closed on holidays").text(), SHOP.replace("tue]", "tue] # closed on holidays"))
+  assert_eq(doc.set_comment_above("open", "The days.").text(), SHOP.replace("open:", "# The days.\nopen:"))
+  assert_eq(yaml.open("base: &b \{port: 80\}\nweb: 1\n").set_yaml("web", "*b").text(), "base: &b \{port: 80\}\nweb: *b\n")
+}
+
+fn test_writing() -> ! {
+  assert_eq(yaml.encode(Config(name: "Le Petit Train", database: Database("db"))), "name: Le Petit Train\ncity: Montreal\ncafes: []\ndatabase:\n  host: db\n  port: 5432\n")
+  assert_eq(yaml.encode({"answer": "no", "version": "1.0", "day": "2026-12-27", "note": "two\nlines\n"}), "answer: \"no\"\nversion: \"1.0\"\nday: \"2026-12-27\"\nnote: |\n  two\n  lines\n")
+  assert_eq(yaml.encode_with({"ports": [80, 443]}, yaml.WriteOptions(short_lists: 40)), "ports: [80, 443]\n")
+  assert_eq(yaml.encode_all([1, 2], yaml.WriteOptions()), "---\n1\n---\n2\n")
+}

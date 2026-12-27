@@ -1,0 +1,179 @@
+/*
+  write_test.bx: values as YAML text, with each setting.
+*/
+
+import json
+import jsonvalue
+import yaml
+import yaml_parse
+
+type Shop {
+  name: String
+  open: Bool = true
+  taxes: List[Float] = []
+  hours: Map[String, String] = {}
+  note: String? = none
+  #[Sensitive]
+  password: String = "x"
+}
+
+// JSON as YAML, checked to read back as the same.
+fn write(text: String, o: yaml.WriteOptions) -> String! {
+  let v = jsonvalue.parse(text)
+  let out = yaml.write_with(v, o)
+  assert(yaml.parse(out).equals(v), out)
+  out
+}
+
+fn plain(text: String) -> String! {
+  write(text, yaml.WriteOptions())
+}
+
+let CAFE = '{"name":"Café Olimpico","seats":[2,4],"menu":[{"item":"latte","cents":525},{"item":"no","sizes":[]}],"none":null,"deep":[[1],[[]],{}],"open":true}'
+
+fn test_a_type() {
+  let shop = Shop(name: "Marché Jean-Talon", taxes: [5.0, 9.975], hours: {"monday": "9:00"})
+  assert_eq(yaml.encode(shop), """
+    name: Marché Jean-Talon
+    open: true
+    taxes:
+      - 5
+      - 9.975
+    hours:
+      monday: "9:00"
+    note: null
+    password: "[hidden]"
+
+    """.replace("  - 5\n", "  - {json.encode(5.0)}\n"))
+  assert_eq(yaml.encode([1, 2]), "- 1\n- 2\n")
+  assert_eq(yaml.encode("no"), "\"no\"\n")
+  assert_eq(yaml.encode_with([1, 2], yaml.WriteOptions(flow: true)), "[1, 2]\n")
+  let nothing: List[Int] = []
+  assert_eq(yaml.encode(nothing), "[]\n")
+  assert_eq(yaml.encode_all(["a", "b"], yaml.WriteOptions()), "---\na\n---\nb\n")
+}
+
+fn test_secrets_when_asked() -> ! {
+  assert(yaml.from_json(json.encode_with_secrets(Shop(name: "a"))).contains("password: x"))
+}
+
+fn test_the_layout() -> ! {
+  assert_eq(plain(CAFE), """
+    name: Café Olimpico
+    seats:
+      - 2
+      - 4
+    menu:
+      - item: latte
+        cents: 525
+      - item: "no"
+        sizes: []
+    none: null
+    deep:
+      - - 1
+      - - []
+      - \{\}
+    open: true
+
+    """)
+  assert_eq(write(CAFE, yaml.WriteOptions(indent: 4, indent_lists: false, short_lists: 20, null_text: "~", sort_keys: true, start: true)), """
+    ---
+    deep:
+    - [1]
+    - - []
+    - \{\}
+    menu:
+    - cents: 525
+      item: latte
+    - item: "no"
+      sizes: []
+    name: Café Olimpico
+    none: ~
+    open: true
+    seats: [2, 4]
+
+    """)
+  assert_eq(write(CAFE, yaml.WriteOptions(flow: true)), "\{name: Café Olimpico, seats: [2, 4], menu: [\{item: latte, cents: 525\}, \{item: \"no\", sizes: []\}], none: null, deep: [[1], [[]], \{\}], open: true\}\n")
+  assert_eq(write('{"a":null,"b":[null]}', yaml.WriteOptions(null_text: "")), "a:\nb:\n  -\n")
+  assert_eq(write('{"a":[null]}', yaml.WriteOptions(null_text: "", flow: true)), "\{a: [null]\}\n")
+  assert_eq(write('{"a":[1,"long enough"],"b":[[1]]}', yaml.WriteOptions(short_lists: 5)), "a:\n  - 1\n  - long enough\nb:\n  - [1]\n")
+}
+
+fn test_indentation_stays_between_1_and_9() -> ! {
+  for n in [-1, 0, 1, 9, 12] {
+    let out = write('{"a":{"b":[{"c":1}]},"t":" x\\ny"}', yaml.WriteOptions(indent: n))
+    let wide = n < 1 ? 1 : n > 9 ? 9 : n
+    assert(out.contains("\n" + " ".repeat(wide) + "b:"), out)
+  }
+}
+
+fn test_empty_values_left_out() -> ! {
+  let o = yaml.WriteOptions(skip_empty: true, rename: {"n": "max-size"})
+  assert_eq(yaml.write_with(jsonvalue.parse('{"a":null,"b":"","c":[],"d":{"e":{}},"n":0,"g":false,"h":[null,{"i":null}]}'), o), "max-size: 0\ng: false\nh:\n  - null\n  - \{\}\n")
+}
+
+// ================================================================ quotes
+
+fn test_quotes_only_when_needed() -> ! {
+  let bare = ["Montreal", "a b", "a-b", "-a", "?a", ":a", "a:b", "a#b", "https://binx-lang.org/x?y=1#z", "été", "日本", "1.2.3", "10.0.0.1", "a'b", "a\"b", "y", "n", "(x)", "+", "+a", "a, b", "a [b]", "a]", "a\{b", "--x", "...x".slice(1, 4), "=a", "a~", "a%b", "a@b", "1a", "e1", "2026", "nullable"]
+  for s in bare {
+    let quoted = json.encode(s)
+    if s == "2026" {
+      assert_eq(plain(quoted), "\"2026\"\n")
+    } else {
+      assert_eq(plain(quoted), "{s}\n")
+    }
+  }
+  let odd = ["no", "Yes", "ON", "off", "null", "~", "true", "1.0", "0x1F", "0o7", "1e3", ".5", ".inf", "-.INF", ".nan", "1_000", "1:30", "0644", "2026-12-27", "2026-12-27T09:30:00Z", "<<", "=", "", " a", "a ", "a:", "a: b", "a #b", "#a", "- a", "-", "--- a", "...", "? a", "&a", "*a", "!a", "|", ">", "%a", "@a", "`a", "[a", "]", "\{a", "\}", ",a", "'a", "a\tb", "+1", "0", "-0x1F"]
+  for s in odd {
+    let out = plain(json.encode(s))
+    assert(out.starts_with("\"") and out.ends_with("\"\n"), "{s} was written {out}")
+  }
+}
+
+fn test_words_of_old_readers() -> ! {
+  let o = yaml.WriteOptions(old_readers: false)
+  assert_eq(write('["no","1:30","2026-12-27","0644","1.0","true"]', o), "- no\n- 1:30\n- 2026-12-27\n- \"0644\"\n- \"1.0\"\n- \"true\"\n")
+}
+
+fn test_the_kind_of_quotes() -> ! {
+  assert_eq(plain('["\\"a\\": b","a\\\\ #b","it\'s: x"]'), "- '\"a\": b'\n- 'a\\ #b'\n- \"it's: x\"\n")
+  let single = yaml.WriteOptions(quote: "single")
+  assert_eq(write('["no","it\'s: x","a\\u0007","a\\tb"]', single), "- 'no'\n- 'it''s: x'\n- \"a\\x07\"\n- 'a\tb'\n")
+  assert_eq(write('{"a":"b","n":1}', yaml.WriteOptions(quote_all: true)), "\"a\": \"b\"\n\"n\": 1\n")
+}
+
+fn test_escapes() -> ! {
+  var s = ""
+  for code in [0, 7, 9, 10, 13, 27, 34, 92, 127, 0x85, 0xA0, 0x2028, 0x2029, 0xFEFF, 0x1F600] {
+    s += yaml_parse.char(code)
+  }
+  assert_eq(plain(json.encode(s)), "\"\\0\\x07\\t\\n\\r\\x1B\\\"\\\\\\x7F\\u0085{yaml_parse.char(0xA0)}\\u2028\\u2029\\uFEFF😀\"\n")
+  assert_eq(plain(json.encode("a{yaml_parse.char(0xA0)}b €")), "\"a{yaml_parse.char(0xA0)}b €\"\n")
+}
+
+// ================================================================ keys and texts of several lines
+
+fn test_keys() -> ! {
+  assert_eq(plain('{"no":1,"":2,"a: b":3,"a\\nb":4,"<<":5,"1":6}'), "\"no\": 1\n\"\": 2\n\"a: b\": 3\n\"a\\nb\": 4\n\"<<\": 5\n\"1\": 6\n")
+  let long = "k".repeat(1100)
+  assert_eq(plain('{"' + long + '":{"a":1},"b":2}'), "? {long}\n:\n  a: 1\nb: 2\n")
+  assert_eq(plain('[{"' + long + '":1}]'), "- ? {long}\n  : 1\n")
+}
+
+fn test_blocks() -> ! {
+  assert_eq(plain('{"a":"one\\ntwo\\n","b":"one\\ntwo","c":"one\\n\\n\\n","d":"  one\\ntwo","e":"\\n one\\n"}'), "a: |\n  one\n  two\nb: |-\n  one\n  two\nc: |+\n  one\n\n\nd: |2-\n    one\n  two\ne: |2\n\n   one\n")
+  assert_eq(plain('["one\\ntwo",["a\\n"]]'), "- |-\n  one\n  two\n- - |\n    a\n")
+  assert_eq(plain('"one\\ntwo\\n"'), "|\n  one\n  two\n")
+  // Quotes when a block would lose something with other readers.
+  assert_eq(plain('["\\n","\\n\\n"," \\n","a\\n\\u0007","\\ta\\nb","a\\nb "]'), "- \"\\n\"\n- \"\\n\\n\"\n- \" \\n\"\n- \"a\\n\\x07\"\n- \"\\ta\\nb\"\n- \"a\\nb \"\n")
+  assert_eq(write('"one\\ntwo\\n"', yaml.WriteOptions(blocks: false)), "\"one\\ntwo\\n\"\n")
+}
+
+fn test_json_text() {
+  assert_eq(yaml.from_json('{"a": [1, "no"]}') catch "", "a:\n  - 1\n  - \"no\"\n")
+  match yaml.from_json("\{") {
+    ok(_) -> assert(false, "read")
+    err(_) -> {}
+  }
+}

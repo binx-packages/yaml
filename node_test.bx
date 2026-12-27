@@ -1,0 +1,176 @@
+/*
+  node_test.bx: looking at the parts of a document.
+*/
+
+import yaml
+
+type Bridge {
+  name: String
+  year: Int
+}
+
+let CITY = """
+  # The city
+  city: Montreal
+  "bridges":
+    - &jc \{name: Jacques-Cartier, year: 1930\}  # over the river
+    - name: 'Champlain'
+      year: 0x7E3
+  best: *jc
+  ? [a, 1]
+  : !Ref x
+  text: |
+    one
+    two
+  more: >-
+    one
+    two
+  rate: 9.975
+  top: .inf
+  low: -.INF
+  not: .nan
+  open: true
+  shut: FALSE
+  nothing:
+  logo: !!binary |
+    SGVs
+    bG8=
+  bad: !!int abc
+  """
+
+fn test_kinds_and_values() -> ! {
+  let d = yaml.open(CITY)
+  var kinds: List[String] = []
+  for path in ["", "bridges", "best", "city", "rate", "top", "not", "open", "nothing", "x", "city.x", "bad", "bridges[1].year"] {
+    kinds.push(d.at(path).kind())
+  }
+  assert_eq(kinds.join(" "), "mapping list mapping text number number number bool null missing missing text number")
+
+  assert_eq(d.at("city").text() ?? "", "Montreal")
+  assert_eq(d.at("rate").text() ?? "", "9.975")
+  assert_eq(d.at("rate").float() ?? 0.0, 9.975)
+  assert_eq("{d.at("rate").decimal() ?? 0.0.to_decimal() ?? 0}", "9.975")
+  assert_eq(d.at("bridges[1].year").int() ?? 0, 2019)
+  assert_eq(d.at("open").bool() ?? false, true)
+  assert_eq(d.at("shut").bool() ?? true, false)
+  assert(d.at("nothing").is_null())
+  assert_eq(d.at("logo").bytes() ?? "".to_bytes(), "Hello".to_bytes())
+
+  let huge = d.at("top").float() ?? 0.0
+  assert(huge > 1e308)
+  assert((d.at("low").float() ?? 0.0) < -1e308)
+  assert((d.at("not").float() ?? 0.0).is_nan())
+
+  // What isn't there, or is of another kind, has no value.
+  for path in ["x", "bridges", "city"] {
+    let n = d.at(path)
+    assert_eq(n.int() ?? -1, -1)
+    assert_eq(n.float() ?? -1.0, -1.0)
+    assert(match n.decimal() {
+      some(_) -> false
+      none -> true
+    })
+    assert(match n.bool() {
+      some(_) -> false
+      none -> true
+    })
+  }
+  assert_eq(d.at("bridges").text() ?? "-", "-")
+  assert_eq(d.at("bridges").bytes() ?? "none".to_bytes(), "none".to_bytes())
+}
+
+fn test_a_node_as_a_type() -> ! {
+  let d = yaml.open(CITY)
+  let b: Bridge = d.at("best").decode()
+  assert_eq(b, Bridge("Jacques-Cartier", 1930))
+  let all: List[Bridge] = d.at("bridges").decode()
+  assert_eq(all.len(), 2)
+  assert_eq(d.at("bridges[-1]").value().encode(), '{"name":"Champlain","year":2019}')
+  assert_eq(d.at("x").value().encode(), "null")
+
+  let whole: Bridge = yaml.open("name: Victoria\nyear: 1859\n").decode()
+  assert_eq(whole.year, 1859)
+}
+
+fn test_items_and_pairs() -> ! {
+  let d = yaml.open(CITY)
+  assert_eq(d.at("bridges").len(), 2)
+  assert_eq(d.at("bridges[0]").len(), 2)
+  assert_eq(d.at("city").len(), 0)
+  var names: List[String] = []
+  for b in d.at("bridges").items() {
+    names.push(b.at("name").text() ?? "")
+  }
+  assert_eq(names, ["Jacques-Cartier", "Champlain"])
+  assert_eq(d.at("city").items().len(), 0)
+  assert_eq(d.at("city").pairs().len(), 0)
+
+  let pairs = d.root().pairs()
+  assert_eq(pairs[0].key.text() ?? "", "city")
+  assert_eq(pairs[0].value.text() ?? "", "Montreal")
+  assert_eq(pairs[3].key.source(), "[a, 1]")
+  assert_eq(pairs[3].value.tag(), "!Ref")
+}
+
+fn test_how_a_node_is_written() -> ! {
+  let d = yaml.open(CITY)
+  var styles: List[String] = []
+  for path in ["", "bridges", "bridges[0]", "city", "bridges[1].name", "text", "more", "best"] {
+    styles.push(d.at(path).style())
+  }
+  assert_eq(styles.join(" "), "block block flow plain single literal folded alias")
+  assert_eq(d.root().pairs()[1].key.style(), "double")
+
+  var tags: List[String] = []
+  for path in ["", "bridges", "city", "bridges[1].year", "rate", "top", "open", "nothing", "logo", "bad"] {
+    tags.push(d.at(path).tag())
+  }
+  assert_eq(tags.join(" "), "!!map !!seq !!str !!int !!float !!float !!bool !!null !!binary !!int")
+
+  assert_eq(d.at("city").line(), 2)
+  assert_eq(d.at("city").column(), 7)
+  assert_eq(d.at("bridges[0]").source(), "&jc \{name: Jacques-Cartier, year: 1930\}")
+  assert_eq(d.at("bridges[0]").anchor(), "jc")
+  assert_eq(d.at("bridges[0]").comment(), "over the river")
+  assert_eq(d.at("best").alias(), "jc")
+  assert_eq(d.at("best").anchor(), "")
+  assert_eq(d.at("city").alias(), "")
+  assert_eq(d.at("city").comment_above(), "The city")
+}
+
+fn test_paths() -> ! {
+  let d = yaml.open("a.b: \{\"[x]\": 1\}\nc: [[1, 2], [3]]\n1: one\ne: \{\"\": 5\}\nm: &m \{q: 1\}\nn: \{<<: *m\}\n")
+  assert_eq(d.at("[\"a.b\"][\"[x]\"]").int() ?? 0, 1)
+  assert_eq(d.at("c[1][0]").int() ?? 0, 3)
+  assert_eq(d.at("c[-2][-1]").int() ?? 0, 2)
+  assert_eq(d.at("1").text() ?? "", "one")
+  assert_eq(d.at("[\"1\"]").text() ?? "", "one")
+  assert_eq(d.at("e[\"\"]").int() ?? 0, 5)
+  assert_eq(d.at("n.q").int() ?? 0, 1)
+  assert(d.has("c[0]"))
+  assert_eq(d.at("c.1.0").int() ?? 0, 3)
+  for path in ["c[5]", "c[-9]", "c.x", "a", "..", "c[", "c[x]", "n.z", "1.x"] {
+    assert(not d.has(path), path)
+  }
+  // `<<` as a key like the others.
+  let raw = yaml.open_with("m: &m \{q: 1\}\nn: \{<<: *m\}\n", yaml.Options(merge: false))
+  assert(not raw.has("n.q"))
+  assert_eq(raw.at("n.<<.q").int() ?? 0, 1)
+}
+
+fn test_duplicates_in_an_open_file() -> ! {
+  let d = yaml.open("a: 1\na: 2\n")
+  assert_eq(d.at("a").int() ?? 0, 1)
+  match d.value() {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert(e.message.contains("already in this mapping"))
+  }
+}
+
+fn test_an_empty_document() -> ! {
+  let d = yaml.open("# nothing\n")
+  assert_eq(d.count(), 0)
+  assert_eq(d.root().kind(), "missing")
+  assert_eq(d.value().encode(), "null")
+  assert_eq(d.root().comment() + d.root().comment_above(), "")
+}

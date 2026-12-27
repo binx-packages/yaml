@@ -1,0 +1,161 @@
+/*
+  suite_test.bx: the official YAML test suite (github.com/yaml/yaml-test-suite,
+  MIT, see NOTICE), 402 cases: what each text is made of (its events), the
+  JSON it stands for, and the texts that must be refused.
+*/
+
+import fs
+import json
+import jsonvalue
+import yaml_parse
+import yaml_values
+
+type Case {
+  id: String
+  name: String
+  yaml: String
+  events: String
+  error: Bool
+  json: String?
+}
+
+private fn cases() -> List[Case]! {
+  let all: List[Case]? = json.decode(fs.read("testdata/yaml-test-suite/cases.json"))
+  all ?? []
+}
+
+private fn tree_of(text: String) -> yaml_parse.Tree! {
+  yaml_parse.read(text.replace("\r\n", "\n").replace("\r", "\n"), yaml_parse.Limits(0, 100))
+}
+
+// ================================================================ events
+
+// A tree in the suite's own notation, one event per line.
+private fn events(t: yaml_parse.Tree) -> String {
+  var out = ["+STR"]
+  for i in 0..t.roots.len() {
+    let mark = t.marks[i]
+    out.push(mark % 2 == 1 ? "+DOC ---" : "+DOC")
+    out.push(node_events(t, t.roots[i]))
+    out.push(mark >= 2 ? "-DOC ..." : "-DOC")
+  }
+  out.push("-STR")
+  out.join("\n") + "\n"
+}
+
+private fn node_events(t: yaml_parse.Tree, id: Int) -> String {
+  var props = ""
+  if t.anchor(id) != "" {
+    props = " &{t.anchor(id)}"
+  }
+  if t.tag(id) != "" {
+    props += " <{t.tag(id)}>"
+  }
+  let kind = t.kind(id)
+  if kind == yaml_parse.ALIAS {
+    return "=ALI {t.s.slice(t.start(id), t.end(id))}"
+  }
+  if kind == yaml_parse.SCALAR {
+    let sign = [":", "'", "\"", "|", ">"][t.style(id)]
+    return "=VAL{props} {sign}{escaped(t.text(id))}"
+  }
+
+  let is_map = kind == yaml_parse.MAPPING
+  let name = is_map ? "MAP" : "SEQ"
+  let flow = t.style(id) == yaml_parse.BLOCK ? "" : is_map ? " \{\}" : " []"
+  var out = ["+{name}{flow}{props}"]
+  var c = t.child(id)
+  while c != 0 {
+    out.push(node_events(t, c))
+    c = t.next(c)
+  }
+  out.push("-{name}")
+  out.join("\n")
+}
+
+private fn escaped(s: String) -> String {
+  let backspace = String.from_bytes([8]) ?? ""
+  s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r").replace(backspace, "\\b").replace("\0", "\\0")
+}
+
+fn test_events() -> ! {
+  var wrong: List[String] = []
+  for c in cases() {
+    if c.error {
+      continue
+    }
+    match tree_of(c.yaml) {
+      ok(t) -> {
+        let got = events(t)
+        if got != c.events {
+          wrong.push("{c.id} {c.name}\n--- yaml\n{c.yaml}\n--- wanted\n{c.events}\n--- got\n{got}")
+        }
+      }
+      err(e) -> wrong.push("{c.id} {c.name}: {e.message}\n--- yaml\n{c.yaml}")
+    }
+  }
+  assert(wrong.len() == 0, "{wrong.len()} wrong:\n{wrong.join("\n==========\n")}")
+}
+
+fn test_refused() -> ! {
+  var wrong: List[String] = []
+  var count = 0
+  for c in cases() {
+    if c.error {
+      count += 1
+      match tree_of(c.yaml) {
+        ok(_) -> wrong.push("{c.id} {c.name}\n{c.yaml}")
+        err(e) -> print("{c.id}: {e.message}")
+      }
+    }
+  }
+  assert(wrong.len() == 0, "{wrong.len()} of {count} accepted:\n{wrong.join("\n==========\n")}")
+}
+
+// ================================================================ JSON
+
+// The cases with JSON: one value per document.
+fn test_json() -> ! {
+  let rules = yaml_values.Rules(true, false, "error", "error", 1_000_000, 100)
+  var wrong: List[String] = []
+  var count = 0
+  for c in cases() {
+    let wanted = c.json ?? ""
+    if c.error or wanted == "" {
+      continue
+    }
+    count += 1
+    let t = tree_of(c.yaml)
+    let values = json_values(wanted)
+    var same = t.roots.len() == values.len()
+    var got: List[String] = []
+    for i in 0..t.roots.len() {
+      // Read both ways: as JSON text and as a tree.
+      let text = yaml_values.json(t, t.roots[i], rules, false).text
+      let built = yaml_values.value(t, t.roots[i], rules)
+      got.push(text)
+      same = same and built.equals(values[i]) and jsonvalue.parse(text).equals(built)
+    }
+    if not same {
+      wrong.push("{c.id} {c.name}\n{c.yaml}\n--- wanted\n{wanted}\n--- got\n{got.join("\n")}")
+    }
+  }
+  assert(wrong.len() == 0, "{wrong.len()} of {count} wrong:\n{wrong.join("\n==========\n")}")
+}
+
+// Several JSON values, each on lines of its own.
+private fn json_values(text: String) -> List[jsonvalue.Value] {
+  var out: List[jsonvalue.Value] = []
+  var held: List[String] = []
+  for line in text.split("\n") {
+    held.push(line)
+    match jsonvalue.parse(held.join("\n")) {
+      ok(v) -> {
+        out.push(v)
+        held = []
+      }
+      err(_) -> {}
+    }
+  }
+  out
+}

@@ -1,0 +1,1647 @@
+/*
+  yaml_parse.bx: YAML text into a flat tree. An inner part of the yaml
+  package: use `import yaml`.
+
+  The reader goes through the text once, by indentation, as YAML 1.2.2
+  describes it. Every node keeps where it is in the text, so `yaml_edit`
+  can change one value and leave each other byte alone, and a failure can
+  say its line.
+
+  Contents:
+    - the tree
+    - the reader: documents, directives
+    - nodes: block lists and mappings
+    - flow lists and mappings
+    - anchors and tags
+    - texts: plain, quoted, blocks
+    - small helpers
+*/
+
+// ================================================================ the tree
+
+// What a node is.
+let SCALAR = 1
+let SEQUENCE = 2
+let MAPPING = 3
+let ALIAS = 4
+
+// How a text is written.
+let PLAIN = 0
+let SINGLE = 1
+let DOUBLE = 2
+let LITERAL = 3
+let FOLDED = 4
+
+// How a list or a mapping is written; PAIR is the `a: b` of `[a: b]`.
+let BLOCK = 0
+let FLOW = 1
+let PAIR = 2
+
+/*
+  The nodes are one list of numbers, WIDTH of them per node, which costs
+  far less than a value each. A node's number is where its part starts.
+
+    KIND    SCALAR, SEQUENCE, MAPPING or ALIAS
+    START   where it starts in the text, after its anchor and tag
+    END     where it ends
+    NEXT    the next node of the same list or mapping, 0 for none
+    CHILD   its first item, or first key (then value, key, value...);
+            for an alias, the node it stands for
+    TEXT    1 + its place in `texts`; 0 when it's in the text as it is
+    STYLE   how it's written
+    PROPS   1 + its place in `prop_at`, 0 for no anchor and no tag
+    ENTRY   where its `-`, its key's start or its `:` is; -1 for a value
+            without a `:`
+*/
+let KIND = 0
+let START = 1
+let END = 2
+let NEXT = 3
+let CHILD = 4
+let TEXT = 5
+let STYLE = 6
+let PROPS = 7
+let ENTRY = 8
+let WIDTH = 9
+
+type Tree {
+  s: String
+  nodes: List[Int]
+  texts: List[String]
+  // An anchor and a tag for each node that has one of them ("" for none).
+  props: List[String]
+  prop_at: List[Int]
+  // Each document's node, and how it's marked: 1 for `---`, 2 for `...`.
+  roots: List[Int]
+  marks: List[Int]
+  // How many aliases there are.
+  aliases: Int
+
+  fn kind(self, id: Int) -> Int {
+    self.nodes[id + KIND]
+  }
+
+  fn start(self, id: Int) -> Int {
+    self.nodes[id + START]
+  }
+
+  fn end(self, id: Int) -> Int {
+    self.nodes[id + END]
+  }
+
+  fn next(self, id: Int) -> Int {
+    self.nodes[id + NEXT]
+  }
+
+  fn child(self, id: Int) -> Int {
+    self.nodes[id + CHILD]
+  }
+
+  fn style(self, id: Int) -> Int {
+    self.nodes[id + STYLE]
+  }
+
+  fn entry(self, id: Int) -> Int {
+    self.nodes[id + ENTRY]
+  }
+
+  // A scalar's text, read: without quotes, escapes or folds.
+  fn text(self, id: Int) -> String {
+    let t = self.nodes[id + TEXT]
+    if t > 0 {
+      return self.texts[t - 1]
+    }
+    let quote = self.nodes[id + STYLE] == PLAIN ? 0 : 1
+    self.s.slice(self.nodes[id + START] + quote, self.nodes[id + END] - quote)
+  }
+
+  // Its anchor's name, "" for none.
+  fn anchor(self, id: Int) -> String {
+    let p = self.nodes[id + PROPS]
+    p == 0 ? "" : self.props[2 * p - 2]
+  }
+
+  // Its tag as written, in full ("tag:yaml.org,2002:int"), "" for none.
+  fn tag(self, id: Int) -> String {
+    let p = self.nodes[id + PROPS]
+    p == 0 ? "" : self.props[2 * p - 1]
+  }
+
+  // Where it starts, its anchor and tag included.
+  fn whole_start(self, id: Int) -> Int {
+    let p = self.nodes[id + PROPS]
+    p == 0 ? self.nodes[id + START] : self.prop_at[p - 1]
+  }
+
+  // The node itself, or what an alias stands for.
+  fn real(self, id: Int) -> Int {
+    self.nodes[id + KIND] == ALIAS ? self.nodes[id + CHILD] : id
+  }
+
+  // A failure at a place in the text: "line 3, column 7: ...".
+  fn fail(self, at: Int, message: String) -> ! {
+    fail_at(self.s, at, message)?
+  }
+}
+
+// ================================================================ the reader
+
+type Limits {
+  size: Int
+  depth: Int
+}
+
+/*
+  Reads the whole text. A step can't give an answer and move forward at
+  once (a `var fn` gives nothing), so each leaves what it made in `got`,
+  and a problem in `bad`.
+*/
+type Reader {
+  s: String
+  n: Int
+  max_depth: Int
+  at: Int = 0
+  // Where the line of `at` starts.
+  row: Int = 0
+
+  // What `skip` found: where it stopped, whether that's the first thing
+  // on its line, after how many spaces, with a tab before it, and whether
+  // it's `---` (1) or `...` (2).
+  seen: Int = -1
+  fresh: Bool = false
+  col: Int = 0
+  tab: Bool = false
+  mark: Int = 0
+
+  got: Int = 0
+  prop: Int = 0
+  last: Int = 0
+  fold: String = ""
+  depth: Int = 0
+  aliases: Int = 0
+  failed: Bool = false
+  bad: String = ""
+  bad_at: Int = 0
+
+  nodes: List[Int] = []
+  texts: List[String] = []
+  props: List[String] = []
+  prop_at: List[Int] = []
+  roots: List[Int] = []
+  marks: List[Int] = []
+  anchors: Map[String, Int] = {}
+  handles: Map[String, String] = {}
+
+  // The byte at `i`, or a line break past the end.
+  private fn byte(self, i: Int) -> Int {
+    i < self.n ? self.s.byte(i) : 10
+  }
+
+  private var fn fail(self, at: Int, message: String) {
+    if not self.failed {
+      self.failed = true
+      self.bad = message
+      self.bad_at = at
+    }
+  }
+
+  // ---------------------------------------------------------------- documents
+
+  var fn documents(self) {
+    // Whether a `%` line may come: at the start, and after `...`.
+    var open = true
+    while not self.failed {
+      self.skip_mark()
+      self.skip()
+      if self.failed {
+        return
+      }
+
+      self.anchors = {}
+      self.handles = {"!": "!", "!!": "tag:yaml.org,2002:"}
+      let directives = open and self.byte(self.at) == 37 and self.col == 0
+      if directives {
+        self.directives()
+        if self.failed {
+          return
+        }
+      }
+      if self.at >= self.n {
+        return
+      }
+
+      if self.mark == 2 {
+        self.end_mark()
+        open = true
+        continue
+      }
+      let flags = self.mark
+      if self.mark == 1 {
+        self.at += 3
+      }
+      self.value(-1, false, false)
+      if self.failed {
+        return
+      }
+      self.roots.push(self.got)
+
+      self.skip()
+      if self.failed {
+        return
+      }
+      if self.at < self.n and self.mark == 0 {
+        self.extra()
+        return
+      }
+      open = self.mark == 2
+      self.marks.push(open ? flags + 2 : flags)
+      if open {
+        self.end_mark()
+      }
+    }
+  }
+
+  // Past a byte order mark: a file, or a document joined to others, may
+  // start with one.
+  private var fn skip_mark(self) {
+    if self.at + 2 < self.n and self.s.byte(self.at) == 0xEF and self.s.byte(self.at + 1) == 0xBB and self.s.byte(self.at + 2) == 0xBF {
+      self.at += 3
+      self.row = self.at
+    }
+  }
+
+  // Past `...`, which ends its line.
+  private var fn end_mark(self) {
+    self.at += 3
+    self.skip()
+    if not self.fresh {
+      self.fail(self.at, "nothing can follow `...` on its line")
+    }
+  }
+
+  // `%YAML 1.2` and `%TAG ! tag:example.com,2026:`, then `---`.
+  private var fn directives(self) {
+    var version = false
+    while not self.failed and self.at < self.n and self.byte(self.at) == 37 and self.col == 0 {
+      let from = self.at
+      while self.byte(self.at) != 10 and not (self.byte(self.at) == 35 and is_blank(self.byte(self.at - 1))) {
+        self.at += 1
+      }
+      let words = words_of(self.s.slice(from, self.at))
+      if words[0] == "%YAML" {
+        if version {
+          self.fail(from, "`%YAML` is written twice: keep one")
+        } else if words.len() != 2 or not is_version(words[1]) {
+          self.fail(from, "`%YAML` takes one version that starts with 1: write `%YAML 1.2`")
+        }
+        version = true
+      } else if words[0] == "%TAG" {
+        if words.len() != 3 or not words[1].starts_with("!") or not words[1].ends_with("!") {
+          self.fail(from, "`%TAG` takes a name between `!` and what it stands for: write `%TAG !e! tag:example.com,2026:`")
+        } else {
+          self.handles[words[1]] = words[2]
+        }
+      }
+      self.skip()
+    }
+    if self.mark != 1 {
+      self.fail(self.at, "a line with `---` must follow the `%` lines; for a text that starts with `%`, use quotes")
+    }
+  }
+
+  // ---------------------------------------------------------------- between nodes
+
+  // To the next thing that isn't a space, a line break or a comment.
+  private var fn skip(self) {
+    if self.at == self.seen {
+      return
+    }
+    let s = self.s
+    let n = self.n
+    var i = self.at
+    var row = self.row
+    var tab = false
+    while i < n {
+      let c = s.byte(i)
+      if c == 32 {
+        i += 1
+      } else if c == 10 {
+        i += 1
+        row = i
+        tab = false
+      } else if c == 9 {
+        tab = true
+        i += 1
+      } else if c == 35 and (i == row or is_blank(s.byte(i - 1))) {
+        i = line_end(s, n, i)
+        if i < n and s.byte(i) != 10 {
+          self.fail(i, control(s.byte(i)))
+          break
+        }
+      } else {
+        break
+      }
+    }
+
+    self.fresh = row != self.row or self.at == row or i >= n
+    self.at = i
+    self.seen = i
+    self.row = row
+    self.tab = tab
+    self.mark = 0
+    if i >= n {
+      self.col = -2
+    } else if i == row and marks_document(s, n, i) {
+      self.mark = s.byte(i) == 45 ? 1 : 2
+      self.col = -2
+    } else if tab and self.fresh {
+      self.col = spaces_from(s, n, row)
+    } else {
+      self.col = i - row
+    }
+  }
+
+  // Whether no value is there: the next thing is on a line of its own,
+  // and not indented more than `parent`. A mapping's value may be a list
+  // at the mapping's own indentation (`same`).
+  private fn nothing(self, parent: Int, same: Bool) -> Bool {
+    if not self.fresh or self.col > parent {
+      return false
+    }
+    not (same and self.col == parent and self.indicator(45))
+  }
+
+  // Whether `c` is at `at`, followed by a space: `- `, `? ` or `: `.
+  private fn indicator(self, c: Int) -> Bool {
+    self.byte(self.at) == c and is_space(self.byte(self.at + 1))
+  }
+
+  // Something follows a value on its line.
+  private var fn extra(self) {
+    let c = self.byte(self.at)
+    let before = self.glued_key()
+    if self.indicator(58) and before > 0 {
+      self.fail(before, "a space is missing after this `:`: a key is written `key: value`")
+    } else if self.indicator(58) {
+      self.fail(self.at, "a key can't be here, the value before it isn't finished: line the key up with the others, or put the whole text in quotes")
+    } else if c == 35 {
+      self.fail(self.at, "a comment needs a space before its `#`")
+    } else if self.fresh {
+      self.fail(self.at, "{self.shown(self.at)} doesn't belong to what is above: check the indentation")
+    } else {
+      self.fail(self.at, "{self.shown(self.at)} follows a value that has ended: put the whole text in quotes, or start a new line")
+    }
+  }
+
+  // Where the `:` of a `key:value` is, when the text just read starts
+  // with one and goes on over the next line; 0 when it doesn't.
+  private fn glued_key(self) -> Int {
+    let id = self.got
+    if self.nodes[id + KIND] != SCALAR or self.nodes[id + STYLE] != PLAIN or self.nodes[id + TEXT] == 0 {
+      return 0
+    }
+    var i = self.nodes[id + START]
+    while self.byte(i) != 58 and not is_space(self.byte(i)) {
+      i += 1
+    }
+    self.byte(i) == 58 ? i : 0
+  }
+
+  // The character at `at`, for a message.
+  private fn shown(self, at: Int) -> String {
+    let end = char_end(self.s, at)
+    end == at ? "the end of the line" : "`{self.s.slice(at, end)}`"
+  }
+
+  private var fn tab_failure(self) {
+    self.fail(self.at, "a tab indents this line: YAML only takes spaces there")
+  }
+
+  // ---------------------------------------------------------------- making nodes
+
+  private var fn node(self, kind: Int, start: Int, end: Int, style: Int) {
+    self.got = self.nodes.len()
+    self.nodes.push(kind)
+    self.nodes.push(start)
+    self.nodes.push(end)
+    self.nodes.push(0)
+    self.nodes.push(0)
+    self.nodes.push(0)
+    self.nodes.push(style)
+    self.nodes.push(0)
+    self.nodes.push(start)
+  }
+
+  // A text that isn't in the file as it reads.
+  private var fn made(self, start: Int, end: Int, style: Int, text: String) {
+    self.node(SCALAR, start, end, style)
+    self.texts.push(text)
+    self.nodes[self.got + TEXT] = self.texts.len()
+  }
+
+  // Puts `id` after `last` in `parent`.
+  private var fn link(self, parent: Int, last: Int, id: Int) {
+    if last == 0 {
+      self.nodes[parent + CHILD] = id
+    } else {
+      self.nodes[last + NEXT] = id
+    }
+  }
+
+  // Gives `id` its anchor and tag.
+  private var fn attach(self, id: Int, p: Int) {
+    if p == 0 {
+      return
+    }
+    if self.nodes[id + KIND] == ALIAS {
+      self.fail(self.prop_at[p - 1], "an alias can't have an anchor or a tag: they go where the value is written")
+      return
+    }
+    self.nodes[id + PROPS] = p
+    let name = self.props[2 * p - 2]
+    if name != "" {
+      self.anchors[name] = id
+    }
+  }
+
+  // ================================================================ nodes: block lists and mappings
+
+  /*
+    The value after a `-`, a `:`, a `?` or a `---`. It's indented more
+    than `parent`. `compact`: a list or a mapping may start on this line
+    (`- a: 1`). `same`: a list may start at `parent`'s own indentation.
+  */
+  private var fn value(self, parent: Int, compact: Bool, same: Bool) {
+    let origin = self.at
+    self.skip()
+    if self.nothing(parent, same) {
+      self.node(SCALAR, origin, origin, PLAIN)
+      return
+    }
+    self.content(parent, compact, same)
+  }
+
+  private var fn enter(self) {
+    self.depth += 1
+    if self.depth > self.max_depth {
+      self.fail(self.at, "more than {self.max_depth} levels inside each other (the setting is max_depth)")
+    }
+  }
+
+  private var fn content(self, parent: Int, compact: Bool, same: Bool) {
+    var outer = 0
+    var inner = 0
+    var start = self.at
+    var col = self.col
+    var block = self.fresh or compact
+    var tab = self.tab
+
+    // Anchors and tags: alone on their line they're for all that follows,
+    // before a key on its line they're the key's.
+    while not self.failed and inner == 0 and self.has_props() {
+      start = self.at
+      col = self.col
+      block = self.fresh or compact
+      tab = self.tab
+      self.read_props(false)
+      let after = self.at
+      let p = self.prop
+      self.skip()
+      if not self.fresh {
+        inner = p
+        continue
+      }
+      self.join_props(outer, p)
+      outer = self.prop
+      if self.nothing(parent, same) {
+        self.node(SCALAR, after, after, PLAIN)
+        self.attach(self.got, outer)
+        return
+      }
+      start = self.at
+      col = self.col
+      block = true
+      tab = self.tab
+    }
+    if self.failed {
+      return
+    }
+
+    let c = self.byte(self.at)
+    if c == 124 or c == 62 {
+      self.block_text(parent)
+      self.finish(outer, inner)
+      return
+    }
+
+    let special = is_space(self.byte(self.at + 1)) and (c == 45 or c == 63 or c == 58)
+    if not special {
+      let row = self.row
+      self.leaf(parent, IN_BLOCK)
+      if self.failed {
+        return
+      }
+      if self.row != row or not self.before_colon() {
+        self.finish(outer, inner)
+        return
+      }
+    }
+
+    // A list or a mapping starts here.
+    if not block {
+      let what = c == 45 and special ? "a list" : "a mapping"
+      self.fail(start, "{what} can't start on this line: put it on the next one, indented, or put the text in quotes")
+    } else if tab {
+      self.tab_failure()
+    } else if inner != 0 and special and c != 58 {
+      self.fail(start, "an anchor or a tag can't be on the same line as `{c == 45 ? "-" : "?"}`: put it on the line above")
+    } else if c == 45 and special {
+      self.sequence(col, outer)
+    } else if c == 63 and special {
+      self.mapping(col, start, outer, 0)
+    } else {
+      if special {
+        self.node(SCALAR, self.at, self.at, PLAIN)
+      }
+      self.attach(self.got, inner)
+      self.mapping(col, start, outer, self.got)
+    }
+  }
+
+  // The node just made isn't a key: everything written before it is its own.
+  private var fn finish(self, outer: Int, inner: Int) {
+    if not self.failed {
+      let id = self.got
+      self.join_props(outer, inner)
+      self.attach(id, self.prop)
+    }
+  }
+
+  // Whether what was just read is a key: ` : ` or `: ` follows, on its line.
+  private fn before_colon(self) -> Bool {
+    let i = past_blanks(self.s, self.n, self.at)
+    self.byte(i) == 58 and is_space(self.byte(i + 1))
+  }
+
+  // A list whose `-` are at column `col`.
+  private var fn sequence(self, col: Int, p: Int) {
+    self.node(SEQUENCE, self.at, self.at, BLOCK)
+    let id = self.got
+    self.enter()
+    var last = 0
+    while true {
+      let entry = self.at
+      self.at += 1
+      self.value(col, true, false)
+      if self.failed {
+        return
+      }
+      self.link(id, last, self.got)
+      last = self.got
+      self.nodes[last + ENTRY] = entry
+
+      self.next_line(col)
+      if not self.another(col) or not self.indicator(45) {
+        break
+      }
+    }
+    self.nodes[id + END] = self.nodes[last + END]
+    self.got = id
+    self.depth -= 1
+    self.attach(id, p)
+  }
+
+  // To the next item or key of what is at column `col`: a failure when
+  // the next line isn't aligned with it.
+  private var fn next_line(self, col: Int) {
+    self.skip()
+    if self.failed {
+      return
+    }
+    if not self.fresh {
+      self.extra()
+    } else if self.col > col {
+      self.fail(self.at, "this line has {plural(self.col, "space")} before it, and the lines it goes with have {col}: line them up")
+    } else if self.col == col and self.tab {
+      self.tab_failure()
+    }
+  }
+
+  // Whether that line is one more item or key.
+  private fn another(self, col: Int) -> Bool {
+    not self.failed and self.col == col
+  }
+
+  // A mapping whose keys are at column `col`. `first` is its first key,
+  // already read, or 0 when it starts with `? `.
+  private var fn mapping(self, col: Int, start: Int, p: Int, first: Int) {
+    self.node(MAPPING, start, start, BLOCK)
+    let id = self.got
+    self.enter()
+    var key = first
+    var last = 0
+    var entry = start
+    while true {
+      if key == 0 and self.indicator(63) {
+        self.at += 1
+        self.value(col, true, true)
+        key = self.got
+        self.skip()
+        var colon = self.at
+        if not self.failed and self.fresh and self.col == col and self.indicator(58) {
+          self.at += 1
+          self.value(col, true, true)
+        } else {
+          self.node(SCALAR, self.nodes[key + END], self.nodes[key + END], PLAIN)
+          colon = -1
+        }
+        self.nodes[self.got + ENTRY] = colon
+      } else {
+        if key == 0 {
+          self.key()
+          key = self.got
+        }
+        if self.failed {
+          return
+        }
+        let colon = past_blanks(self.s, self.n, self.at)
+        if colon - entry > 1024 {
+          self.fail(entry, "a key longer than 1024 characters needs `? ` before it, and its `:` on the next line")
+        }
+        self.at = colon + 1
+        self.value(col, false, true)
+        self.nodes[self.got + ENTRY] = colon
+      }
+      if self.failed {
+        return
+      }
+      self.link(id, last, key)
+      self.nodes[key + ENTRY] = entry
+      last = self.got
+      self.nodes[key + NEXT] = last
+
+      self.next_line(col)
+      if not self.another(col) {
+        break
+      }
+      entry = self.at
+      key = 0
+    }
+    self.nodes[id + END] = self.nodes[last + END]
+    self.got = id
+    self.depth -= 1
+    self.attach(id, p)
+  }
+
+  // A key that isn't the first of its mapping, with its anchor and tag.
+  private var fn key(self) {
+    var p = 0
+    if self.has_props() {
+      self.read_props(false)
+      p = self.prop
+      self.skip()
+      if self.fresh {
+        self.fail(self.at, "a key must follow its anchor or tag on the same line")
+      }
+    }
+    if self.failed {
+      return
+    }
+    if self.indicator(58) {
+      self.node(SCALAR, self.at, self.at, PLAIN)
+      self.attach(self.got, p)
+      return
+    }
+    if self.indicator(45) {
+      self.fail(self.at, "a list item among the keys of a mapping: indent it under its key, or give it a key")
+      return
+    }
+
+    let from = self.at
+    let row = self.row
+    self.leaf(-1, IN_KEY)
+    if self.failed {
+      return
+    }
+    if self.row != row {
+      self.fail(from, "a key must be on one line: write the line breaks as `\\n` between double quotes")
+    } else if not self.before_colon() {
+      let text = self.s.slice(from, self.at)
+      let glued = text.find(":") ?? 0
+      if glued > 0 {
+        self.fail(from + glued, "a space is missing after `:`: write `{text.slice(0, glued)}: {text.slice(glued + 1, text.len())}`")
+      } else {
+        self.fail(self.at, "a `:` is missing after `{text}`: a key is written `{text}: value`")
+      }
+    }
+    self.attach(self.got, p)
+  }
+
+  // ================================================================ flow lists and mappings
+
+  // `[a, b]` or `{a: b}`.
+  private var fn flow(self, parent: Int) {
+    let open = self.at
+    let is_map = self.s.byte(open) == 123
+    let close = is_map ? 125 : 93
+    self.node(is_map ? MAPPING : SEQUENCE, open, open, FLOW)
+    let id = self.got
+    self.enter()
+    self.at += 1
+
+    var last = 0
+    while true {
+      self.flow_skip(parent, open)
+      if self.failed {
+        return
+      }
+      if self.byte(self.at) == close {
+        break
+      }
+      if self.byte(self.at) == 44 {
+        self.fail(self.at, "a `,` with nothing before it: remove it, or write the value (`null` for none)")
+        return
+      }
+
+      // One item, or a key and its value.
+      let entry = self.at
+      let row = self.row
+      let explicit = self.byte(self.at) == 63 and ends_plain(self.byte(self.at + 1))
+      if explicit {
+        self.at += 1
+      }
+      self.flow_value(parent, open)
+      let key = self.got
+      self.flow_skip(parent, open)
+      if self.failed {
+        return
+      }
+      // After quotes or a bracket, the `:` needs no space: `{"a":1}`.
+      let quoted = self.nodes[key + KIND] != ALIAS and (self.nodes[key + KIND] != SCALAR or self.nodes[key + STYLE] != PLAIN)
+      let colon = self.byte(self.at) == 58 and (quoted or ends_plain(self.byte(self.at + 1)))
+      var made = key
+      if is_map or explicit or colon {
+        let colon_at = self.at
+        if colon {
+          if not is_map and not explicit and (self.row != row or self.at - entry > 1024) {
+            self.fail(self.at, "inside `[ ]`, a key and its `:` must be on one line: put the pair in `\{ }`")
+          }
+          self.at += 1
+          self.flow_value(parent, open)
+          self.flow_skip(parent, open)
+        } else {
+          self.node(SCALAR, self.nodes[key + END], self.nodes[key + END], PLAIN)
+        }
+        if self.failed {
+          return
+        }
+        made = self.got
+        self.nodes[made + ENTRY] = colon ? colon_at : -1
+        self.nodes[key + NEXT] = made
+      }
+      self.nodes[key + ENTRY] = entry
+      if made != key and not is_map {
+        self.node(MAPPING, entry, self.nodes[made + END], PAIR)
+        self.nodes[self.got + CHILD] = key
+        made = self.got
+        self.link(id, last, made)
+      } else {
+        self.link(id, last, key)
+      }
+      last = made
+
+      let c = self.byte(self.at)
+      if c == 44 {
+        self.at += 1
+      } else if c != close {
+        self.fail(self.at, "{self.shown(self.at)} where a `,` or a `{is_map ? "}" : "]"}` was expected, for the `{is_map ? "\{" : "["}` of line {line_of(self.s, open)}")
+      }
+    }
+    self.at += 1
+    self.nodes[id + END] = self.at
+    self.got = id
+    self.depth -= 1
+  }
+
+  // To the next thing inside `[ ]` or `{ }`, which started at `open`.
+  private var fn flow_skip(self, parent: Int, open: Int) {
+    self.skip()
+    let c = self.byte(self.at)
+    if self.at >= self.n or self.mark > 0 {
+      let map = self.s.byte(open) == 123
+      self.fail(open, "this `{map ? "\{" : "["}` is never closed: add its `{map ? "}" : "]"}`")
+    } else if c == 35 {
+      self.fail(self.at, "a comment needs a space before its `#`")
+    } else if self.fresh and self.col <= parent and c != 93 and c != 125 {
+      let map = self.s.byte(open) == 123
+      self.fail(self.at, "this line is inside the `{map ? "\{" : "["}` of line {line_of(self.s, open)}: add the `{map ? "}" : "]"}` it misses, or indent this line")
+    }
+  }
+
+  // One value inside `[ ]` or `{ }`; an empty one before `,`, `:` or the end.
+  private var fn flow_value(self, parent: Int, open: Int) {
+    var origin = self.at
+    var p = 0
+    self.flow_skip(parent, open)
+    if self.failed {
+      return
+    }
+    // An anchor and a tag can be on two lines.
+    while not self.failed and self.has_props() {
+      self.read_props(true)
+      self.join_props(p, self.prop)
+      p = self.prop
+      origin = self.at
+      self.flow_skip(parent, open)
+    }
+    if self.failed {
+      return
+    }
+    let c = self.byte(self.at)
+    if c == 44 or c == 93 or c == 125 or c == 58 and ends_plain(self.byte(self.at + 1)) {
+      self.node(SCALAR, origin, origin, PLAIN)
+    } else {
+      self.leaf(parent, IN_FLOW)
+    }
+    if not self.failed {
+      self.attach(self.got, p)
+    }
+  }
+
+  // ================================================================ anchors and tags
+
+  private fn has_props(self) -> Bool {
+    let c = self.byte(self.at)
+    c == 38 or c == 33
+  }
+
+  // `&name` and `!tag`, in any order, on one line. `in_flow`: a `,` or a
+  // bracket may follow them.
+  private var fn read_props(self, in_flow: Bool) {
+    let from = self.at
+    var anchor = ""
+    var tag = ""
+    while not self.failed and self.has_props() {
+      let start = self.at
+      if self.byte(self.at) == 38 {
+        self.read_name()
+        if anchor != "" {
+          self.fail(start, "this value has two anchors: keep one")
+        }
+        anchor = self.s.slice(start + 1, self.at)
+        self.anchors[anchor] = 0
+      } else {
+        if tag != "" {
+          self.fail(start, "this value has two tags: keep one")
+        }
+        self.read_tag()
+        tag = self.fold
+      }
+      let c = self.byte(self.at)
+      if not is_space(c) and not (in_flow and is_flow(c)) {
+        self.fail(self.at, "a space is missing before {self.shown(self.at)}, after an anchor or a tag")
+      }
+      self.last = self.at
+      self.at = past_blanks(self.s, self.n, self.at)
+    }
+    self.at = self.last
+    self.add_props(from, anchor, tag)
+  }
+
+  private var fn add_props(self, at: Int, anchor: String, tag: String) {
+    self.props.push(anchor)
+    self.props.push(tag)
+    self.prop_at.push(at)
+    self.prop = self.prop_at.len()
+  }
+
+  // Two groups as one, each 0 for none: `!!map` on a line, `&a` on the next.
+  private var fn join_props(self, a: Int, b: Int) {
+    self.prop = a == 0 ? b : a
+    if a == 0 or b == 0 {
+      return
+    }
+    let names = [self.props[2 * a - 2], self.props[2 * b - 2]]
+    let tags = [self.props[2 * a - 1], self.props[2 * b - 1]]
+    if names[0] != "" and names[1] != "" or tags[0] != "" and tags[1] != "" {
+      self.fail(self.prop_at[b - 1], "this value has two anchors or two tags: keep one")
+      return
+    }
+    self.add_props(self.prop_at[a - 1], names.join(""), tags.join(""))
+  }
+
+  // Past the `&` or `*` at `at` and the name after it.
+  private var fn read_name(self) {
+    let from = self.at + 1
+    var i = from
+    while not is_space(self.byte(i)) and not is_flow(self.byte(i)) {
+      i += 1
+    }
+    if i == from {
+      let sign = self.byte(self.at) == 38 ? "&" : "*"
+      self.fail(self.at, "a name must follow `{sign}`; for a text that starts with it, use quotes: \"{sign}...\"")
+    }
+    self.at = i
+  }
+
+  // Past the tag at `at`; its full form goes in `fold`.
+  private var fn read_tag(self) {
+    let from = self.at
+    var i = from + 1
+    if self.byte(i) == 60 {
+      while self.byte(i) != 62 and not is_space(self.byte(i)) {
+        i += 1
+      }
+      if self.byte(i) != 62 or i == from + 2 {
+        self.fail(from, "a tag that starts with `!<` ends with `>`: `!<tag:example.com,2026:city>`")
+        return
+      }
+      self.fold = self.s.slice(from + 2, i)
+      self.at = i + 1
+      return
+    }
+
+    // `!`, `!name`, `!!name` or `!handle!name`.
+    var split = from + 1
+    while not is_space(self.byte(i)) and not is_flow(self.byte(i)) and self.byte(i) != 34 {
+      if self.byte(i) == 33 {
+        split = i + 1
+      }
+      i += 1
+    }
+    let handle = self.s.slice(from, split)
+    let name = percent_decoded(self.s.slice(split, i))
+    match self.handles[handle] {
+      some(prefix) -> self.fold = prefix + name
+      none -> self.fail(from, "the tag name `{handle}` isn't declared: add `%TAG {handle} tag:example.com,2026:` and `---` before the document")
+    }
+    if name == "" and handle != "!" {
+      self.fail(from, "the tag `{handle}` needs a name after it, like `!!str`")
+    }
+    self.at = i
+  }
+
+  // ================================================================ texts
+
+  // An alias, a quoted text, a list or mapping in brackets, or plain text.
+  private var fn leaf(self, parent: Int, place: Int) {
+    let c = self.byte(self.at)
+    if c == 34 {
+      self.double_quoted(parent)
+    } else if c == 39 {
+      self.single_quoted(parent)
+    } else if c == 91 or c == 123 {
+      self.flow(parent)
+    } else if c == 42 {
+      self.alias()
+    } else {
+      self.plain(parent, place)
+    }
+  }
+
+  private var fn alias(self) {
+    let from = self.at
+    self.read_name()
+    if self.failed {
+      return
+    }
+    let name = self.s.slice(from + 1, self.at)
+    let target = self.anchors[name] ?? -1
+    if target == 0 {
+      self.fail(from, "`*{name}` is inside the value that `&{name}` names: a value can't contain itself")
+    } else if target < 0 and name.ends_with(":") {
+      self.fail(from, "an alias used as a key needs a space before its `:`: write `*{name.slice(0, name.len() - 1)} :`")
+    } else if target < 0 {
+      self.fail(from, "nothing before this line is named `&{name}`; for a text that starts with `*`, use quotes: \"*{name}\"")
+    }
+    self.node(ALIAS, from, self.at, PLAIN)
+    self.nodes[self.got + CHILD] = target
+    self.aliases += 1
+  }
+
+  // ---------------------------------------------------------------- plain
+
+  // Text without quotes, over one line or several.
+  private var fn plain(self, parent: Int, place: Int) {
+    let s = self.s
+    let n = self.n
+    let in_flow = place == IN_FLOW
+    let from = self.at
+    self.check_first(in_flow)
+    if self.failed {
+      return
+    }
+    self.scan_plain(in_flow)
+    var end = self.last
+    if place == IN_KEY or self.at >= n or s.byte(self.at) != 10 {
+      self.at = end
+      self.node(SCALAR, from, end, PLAIN)
+      return
+    }
+
+    // The lines after it, when they're part of the text.
+    var parts: List[String] = []
+    while self.at < n and s.byte(self.at) == 10 {
+      var breaks = 0
+      var row = self.at
+      var i = self.at
+      while i < n and s.byte(i) == 10 {
+        breaks += 1
+        row = i + 1
+        i = past_blanks(s, n, row)
+      }
+      if i >= n or s.byte(i) == 35 or spaces_from(s, n, row) <= parent or i == row and marks_document(s, n, i) {
+        break
+      }
+      let c = s.byte(i)
+      if in_flow and (is_flow(c) or c == 58 and ends_plain(self.byte(i + 1))) {
+        break
+      }
+      if parts.len() == 0 {
+        parts.push(s.slice(from, end))
+      }
+      parts.push(breaks == 1 ? " " : "\n".repeat(breaks - 1))
+      self.row = row
+      self.at = i
+      self.scan_plain(in_flow)
+      end = self.last
+      parts.push(s.slice(i, end))
+    }
+    self.at = end
+    if parts.len() == 0 {
+      self.node(SCALAR, from, end, PLAIN)
+    } else {
+      self.made(from, end, PLAIN, parts.join(""))
+    }
+  }
+
+  // Whether plain text may start with the character at `at`.
+  private var fn check_first(self, in_flow: Bool) {
+    let c = self.byte(self.at)
+    let next = self.byte(self.at + 1)
+    if c == 45 or c == 63 or c == 58 {
+      if is_space(next) or in_flow and is_flow(next) {
+        self.fail(self.at, "{self.shown(self.at)} can't be here by itself: for that text, use quotes")
+      }
+    } else if c == 93 or c == 125 or c == 44 {
+      self.fail(self.at, "{self.shown(self.at)} without the bracket that opens it: for that text, use quotes")
+    } else if c == 35 or c == 37 or c == 64 or c == 96 or c == 124 or c == 62 {
+      self.fail(self.at, "a text can't start with {self.shown(self.at)}: put it in quotes")
+    }
+  }
+
+  // Along one line of plain text: `at` stops at what ends it, and `last`
+  // is the end of the text, without the spaces after it.
+  private var fn scan_plain(self, in_flow: Bool) {
+    let s = self.s
+    let n = self.n
+    var i = self.at
+    var last = i
+    while i < n {
+      let c = s.byte(i)
+      if c > 58 {
+        if in_flow and is_flow(c) {
+          break
+        }
+        i += 1
+        last = i
+      } else if c == 32 or c == 9 {
+        i += 1
+      } else if c == 10 {
+        break
+      } else if c == 58 {
+        let next = i + 1 < n ? s.byte(i + 1) : 10
+        if is_space(next) or in_flow and is_flow(next) {
+          break
+        }
+        i += 1
+        last = i
+      } else if c == 35 and last < i or in_flow and c == 44 {
+        break
+      } else {
+        if c < 32 {
+          self.fail(i, control(c))
+          break
+        }
+        i += 1
+        last = i
+      }
+    }
+    self.at = i
+    self.last = last
+  }
+
+  // ---------------------------------------------------------------- quoted
+
+  private var fn single_quoted(self, parent: Int) {
+    let s = self.s
+    let n = self.n
+    let start = self.at
+    var i = start + 1
+    var from = i
+    var parts: List[String] = []
+    while i < n {
+      let c = s.byte(i)
+      if c == 39 {
+        if i + 1 < n and s.byte(i + 1) == 39 {
+          parts.push(s.slice(from, i + 1))
+          i += 2
+          from = i
+          continue
+        }
+        self.end_quoted(start, i, SINGLE, parts, from)
+        return
+      }
+      if c == 10 {
+        parts.push(s.slice(from, before_blanks(s, from, i)))
+        self.fold_line(i, parent, false)
+        if self.failed {
+          return
+        }
+        parts.push(self.fold)
+        i = self.at
+        from = i
+        continue
+      }
+      if c < 32 and c != 9 {
+        self.fail(i, control(c))
+        return
+      }
+      i += 1
+    }
+    self.fail(start, "the text that starts here never ends: a `'` is missing")
+  }
+
+  private var fn double_quoted(self, parent: Int) {
+    let s = self.s
+    let n = self.n
+    let start = self.at
+    var i = start + 1
+    var from = i
+    var parts: List[String] = []
+    while i < n {
+      let c = s.byte(i)
+      if c == 34 {
+        self.end_quoted(start, i, DOUBLE, parts, from)
+        return
+      }
+      if c == 92 {
+        parts.push(s.slice(from, i))
+        if self.byte(i + 1) == 10 {
+          self.fold_line(i + 1, parent, true)
+        } else {
+          self.escape(i)
+        }
+        if self.failed {
+          return
+        }
+        parts.push(self.fold)
+        i = self.at
+        from = i
+        continue
+      }
+      if c == 10 {
+        parts.push(s.slice(from, before_blanks(s, from, i)))
+        self.fold_line(i, parent, false)
+        if self.failed {
+          return
+        }
+        parts.push(self.fold)
+        i = self.at
+        from = i
+        continue
+      }
+      if c < 32 and c != 9 {
+        self.fail(i, control(c))
+        return
+      }
+      i += 1
+    }
+    self.fail(start, "the text that starts here never ends: a `\"` is missing")
+  }
+
+  // The closing quote is at `i`; what's left of the text is from `from`.
+  private var fn end_quoted(self, start: Int, i: Int, style: Int, parts: List[String], from: Int) {
+    self.at = i + 1
+    if parts.len() == 0 {
+      self.node(SCALAR, start, i + 1, style)
+      return
+    }
+    self.made(start, i + 1, style, parts.join("") + self.s.slice(from, i))
+  }
+
+  // From the line break at `i` to the next text inside quotes: one break
+  // reads as a space, more as line breaks. `escaped`: after a `\`, which
+  // joins the two lines.
+  private var fn fold_line(self, i: Int, parent: Int, escaped: Bool) {
+    let s = self.s
+    let n = self.n
+    var breaks = 0
+    var at = i
+    while at < n and s.byte(at) == 10 {
+      breaks += 1
+      self.row = at + 1
+      at = past_blanks(s, n, at + 1)
+    }
+    self.at = at
+    if at >= n {
+      return
+    }
+    if at == self.row and marks_document(s, n, at) {
+      self.fail(at, "a document can't end or start inside quotes: close the text first, or indent this line")
+    } else if spaces_from(s, n, self.row) <= parent {
+      self.fail(at, "this line is inside quotes that opened above: close them there, or indent this line more than the key it belongs to")
+    }
+    self.fold = breaks > 1 ? "\n".repeat(breaks - 1) : escaped ? "" : " "
+  }
+
+  // The escape at `i`: what it stands for goes in `fold`.
+  private var fn escape(self, i: Int) {
+    let c = self.byte(i + 1)
+    self.at = i + 2
+    let digits = c == 120 ? 2 : c == 117 ? 4 : c == 85 ? 8 : 0
+    if digits == 0 {
+      let code = escape_code(c)
+      if code < 0 {
+        self.fail(i, "`\\{self.s.slice(i + 1, char_end(self.s, i + 1))}` isn't an escape: write `\\\\` for a `\\`, or put the text in single quotes")
+        return
+      }
+      self.fold = char(code)
+      return
+    }
+
+    var code = hex(self.s, self.n, i + 2, digits)
+    self.at = i + 2 + digits
+    // Two halves of a pair, as JSON writes characters past U+FFFF.
+    if code >= 0xD800 and code < 0xDC00 and self.byte(self.at) == 92 and self.byte(self.at + 1) == 117 {
+      let low = hex(self.s, self.n, self.at + 2, 4)
+      if low >= 0xDC00 and low < 0xE000 {
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+        self.at += 6
+      }
+    }
+    if code < 0 {
+      self.fail(i, "this escape needs {digits} hexadecimal digits")
+    } else if code > 0x10FFFF or code >= 0xD800 and code < 0xE000 {
+      self.fail(i, "this escape isn't a character of Unicode")
+    } else {
+      self.fold = char(code)
+    }
+  }
+
+  // ---------------------------------------------------------------- blocks: `|` and `>`
+
+  private var fn block_text(self, parent: Int) {
+    let s = self.s
+    let n = self.n
+    let start = self.at
+    let style = s.byte(start) == 124 ? LITERAL : FOLDED
+
+    // The rest of the first line: `|`, `|-`, `|+`, `|2`, `|2-`, a comment.
+    var i = start + 1
+    var chomp = 0
+    var digit = 0
+    while i < n and not is_space(s.byte(i)) {
+      let c = s.byte(i)
+      if (c == 43 or c == 45) and chomp == 0 {
+        chomp = c
+      } else if c >= 49 and c <= 57 and digit == 0 {
+        digit = c - 48
+      } else {
+        self.fail(i, "{self.shown(i)} can't follow `{s.slice(start, start + 1)}`: the text starts on the next line, and only `-`, `+` or its indentation (1 to 9) goes here")
+        return
+      }
+      i += 1
+    }
+    var end = i
+    let after = past_blanks(s, n, i)
+    if after < n and s.byte(after) != 10 and (s.byte(after) != 35 or after == i) {
+      self.fail(after, "{self.shown(after)} can't follow `{s.slice(start, i)}`: the text starts on the next line")
+      return
+    }
+    i = line_end(s, n, after)
+
+    // How far the text is indented: as told, or as its first line is.
+    var indent = digit > 0 ? digit + (parent < 0 ? 0 : parent) : -1
+    if digit == 0 {
+      var row = i + 1
+      var most = 0
+      while row < n {
+        let spaces = spaces_from(s, n, row)
+        if row + spaces < n and s.byte(row + spaces) != 10 {
+          indent = spaces
+          if most > spaces and spaces > parent {
+            self.fail(row, "the empty lines above have {most} spaces, more than this first line's {spaces}: remove their spaces")
+            return
+          }
+          break
+        }
+        most = spaces > most ? spaces : most
+        row += spaces + 1
+      }
+      if indent <= parent {
+        indent = parent + 1 > most ? parent + 1 : most
+      }
+    }
+
+    // The lines, and how many empty ones follow the last.
+    var lines: List[String] = []
+    var empty = 0
+    var row = i + 1
+    while row < n {
+      let spaces = spaces_from(s, n, row)
+      let blank = row + spaces >= n or s.byte(row + spaces) == 10
+      if blank and spaces <= indent {
+        empty += 1
+        row += spaces + 1
+        if chomp == 43 {
+          end = row - 1 < n ? row - 1 : n
+        }
+        continue
+      }
+      if spaces < indent or spaces == 0 and marks_document(s, n, row) {
+        if lines.len() == 0 and s.byte(row + spaces) == 9 {
+          self.fail(row + spaces, "a tab indents this line: YAML only takes spaces there")
+        }
+        break
+      }
+      for _ in 0..empty {
+        lines.push("")
+      }
+      empty = 0
+      let stop = line_end(s, n, row)
+      if stop < n and s.byte(stop) != 10 {
+        self.fail(stop, control(s.byte(stop)))
+        return
+      }
+      lines.push(s.slice(row + indent, stop))
+      end = stop
+      row = stop + 1
+    }
+    var text = style == LITERAL ? lines.join("\n") : folded(lines)
+    if chomp != 45 and lines.len() > 0 {
+      text = text + "\n"
+    }
+    if chomp == 43 {
+      text = text + "\n".repeat(empty)
+    }
+    self.made(start, end, style, text)
+    self.at = row < n ? row : n
+    self.row = self.at
+  }
+}
+
+// Where a text is being read.
+let IN_BLOCK = 0
+let IN_KEY = 1
+let IN_FLOW = 2
+
+/*
+  Reads YAML text whose line breaks are all `\n`. Invalid when it isn't
+  YAML, with the line and the column in the message and in the fields.
+*/
+fn read(text: String, limits: Limits) -> Tree! {
+  if limits.size > 0 and text.len() > limits.size {
+    return Invalid("the text is {text.len()} bytes, more than the limit of {limits.size} (the setting is max_size)")
+  }
+  var r = Reader(text, text.len(), limits.depth)
+  // Position 0 is no node, so that 0 can say "none".
+  r.nodes = List.filled(WIDTH, 0)
+  r.documents()
+  if r.failed {
+    fail_at(text, r.bad_at, r.bad)?
+  }
+  Tree(text, r.nodes, r.texts, r.props, r.prop_at, r.roots, r.marks, r.aliases)
+}
+
+// Invalid, saying where: "line 3, column 7: ...".
+fn fail_at(s: String, at: Int, message: String) -> ! {
+  let line = line_of(s, at)
+  let column = column_of(s, at)
+  return Invalid("line {line}, column {column}: {message}", {"line": "{line}", "column": "{column}"})
+}
+
+// ================================================================ small helpers
+
+private fn is_blank(c: Int) -> Bool {
+  c == 32 or c == 9
+}
+
+fn is_space(c: Int) -> Bool {
+  c == 32 or c == 10 or c == 9
+}
+
+// `,`, `[`, `]`, `{` or `}`.
+fn is_flow(c: Int) -> Bool {
+  c == 44 or c == 91 or c == 93 or c == 123 or c == 125
+}
+
+private fn ends_plain(c: Int) -> Bool {
+  is_space(c) or is_flow(c)
+}
+
+// Whether `---` or `...` is at `i`, the start of a line.
+fn marks_document(s: String, n: Int, i: Int) -> Bool {
+  if i + 3 > n {
+    return false
+  }
+  let c = s.byte(i)
+  (c == 45 or c == 46) and s.byte(i + 1) == c and s.byte(i + 2) == c and (i + 3 == n or is_space(s.byte(i + 3)))
+}
+
+fn past_blanks(s: String, n: Int, from: Int) -> Int {
+  var i = from
+  while i < n and (s.byte(i) == 32 or s.byte(i) == 9) {
+    i += 1
+  }
+  i
+}
+
+// The end of the text between `from` and `to`, without its last blanks.
+private fn before_blanks(s: String, from: Int, to: Int) -> Int {
+  var i = to
+  while i > from and is_blank(s.byte(i - 1)) {
+    i -= 1
+  }
+  i
+}
+
+// How many spaces follow `from`.
+fn spaces_from(s: String, n: Int, from: Int) -> Int {
+  var i = from
+  while i < n and s.byte(i) == 32 {
+    i += 1
+  }
+  i - from
+}
+
+// The end of the line `from` is on, or the first character on it that
+// YAML doesn't allow.
+fn line_end(s: String, n: Int, from: Int) -> Int {
+  var i = from
+  while i < n and (s.byte(i) >= 32 or s.byte(i) == 9) {
+    i += 1
+  }
+  i
+}
+
+// The end of the character that starts at `at`.
+private fn char_end(s: String, at: Int) -> Int {
+  var i = at + 1
+  while i < s.len() and s.byte(i) >= 0x80 and s.byte(i) < 0xC0 {
+    i += 1
+  }
+  i < s.len() ? i : s.len()
+}
+
+fn line_of(s: String, at: Int) -> Int {
+  var line = 1
+  for i in 0..at {
+    if s.byte(i) == 10 {
+      line += 1
+    }
+  }
+  line
+}
+
+// The column in characters, from 1.
+fn column_of(s: String, at: Int) -> Int {
+  var column = 1
+  var i = at
+  while i > 0 and s.byte(i - 1) != 10 {
+    i -= 1
+    if s.byte(i) < 0x80 or s.byte(i) >= 0xC0 {
+      column += 1
+    }
+  }
+  column
+}
+
+private fn control(c: Int) -> String {
+  let digits = "0123456789ABCDEF"
+  let code = digits.slice(c >> 4, (c >> 4) + 1) + digits.slice(c & 15, (c & 15) + 1)
+  "the control character U+00{code} can't be written as it is: use \"\\x{code}\", in double quotes"
+}
+
+fn plural(n: Int, word: String) -> String {
+  n == 1 ? "1 {word}" : "{n} {word}s"
+}
+
+private fn words_of(line: String) -> List[String] {
+  var out: List[String] = []
+  for w in line.replace("\t", " ").split(" ") {
+    if w != "" {
+      out.push(w)
+    }
+  }
+  out
+}
+
+// `1.1`, `1.2`: any version that starts with 1.
+private fn is_version(text: String) -> Bool {
+  text.starts_with("1.") and (text.slice(2, text.len()).to_int() ?? -1) >= 0
+}
+
+// A folded block's lines as one text: a line break between two lines is a
+// space, unless one of them is empty or indented more.
+private fn folded(lines: List[String]) -> String {
+  var parts: List[String] = []
+  var breaks = 0
+  var spaced = true
+  for i in 0..lines.len() {
+    let line = lines[i]
+    if line == "" {
+      breaks += 1
+      continue
+    }
+    let more = is_blank(line.byte(0))
+    if parts.len() > 0 {
+      parts.push(more or spaced ? "\n".repeat(breaks + 1) : breaks == 0 ? " " : "\n".repeat(breaks))
+    } else {
+      parts.push("\n".repeat(breaks))
+    }
+    parts.push(line)
+    spaced = more
+    breaks = 0
+  }
+  parts.join("")
+}
+
+// What the character after a `\` stands for, -1 when it isn't an escape.
+private fn escape_code(c: Int) -> Int {
+  match c {
+    48 -> 0
+    97 -> 7
+    98 -> 8
+    116 -> 9
+    9 -> 9
+    110 -> 10
+    118 -> 11
+    102 -> 12
+    114 -> 13
+    101 -> 27
+    32 -> 32
+    34 -> 34
+    47 -> 47
+    92 -> 92
+    78 -> 0x85
+    95 -> 0xA0
+    76 -> 0x2028
+    80 -> 0x2029
+    _ -> -1
+  }
+}
+
+// `digits` hexadecimal digits from `at`; -1 when they aren't.
+private fn hex(s: String, n: Int, at: Int, digits: Int) -> Int {
+  if at + digits > n {
+    return -1
+  }
+  var v = 0
+  for k in 0..digits {
+    let d = hex_digit(s.byte(at + k))
+    if d < 0 {
+      return -1
+    }
+    v = v * 16 + d
+  }
+  v
+}
+
+// A hexadecimal digit's value, -1 for another character.
+fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  let low = c | 32
+  low >= 97 and low <= 102 ? low - 87 : -1
+}
+
+// A character of Unicode as text.
+fn char(code: Int) -> String {
+  let bytes = if code < 0x80 {
+    [code]
+  } else if code < 0x800 {
+    [0xC0 | (code >> 6), 0x80 | (code & 0x3F)]
+  } else if code < 0x10000 {
+    [0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)]
+  } else {
+    [0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)]
+  }
+  String.from_bytes(bytes) ?? ""
+}
+
+// A tag's `%21` as `!`. A `%` that isn't a code stays as it is.
+private fn percent_decoded(text: String) -> String {
+  if not text.contains("%") {
+    return text
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < text.len() {
+    let code = text.byte(i) == 37 ? hex(text, text.len(), i + 1, 2) : -1
+    out.push(code < 0 ? text.byte(i) : code)
+    i += code < 0 ? 1 : 3
+  }
+  String.from_bytes(out) ?? text
+}

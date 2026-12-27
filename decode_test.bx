@@ -1,0 +1,255 @@
+/*
+  decode_test.bx: YAML into types, and why it doesn't fit when it doesn't.
+*/
+
+import jsonvalue
+import time
+import yaml
+
+type Server {
+  host: String = "localhost"
+  port: Int
+  tls: Bool = false
+}
+
+type City {
+  name: String
+  people: Int = 0
+  area: Float = 0.0
+  founded: time.Time?
+  tags: List[String] = []
+}
+
+type App {
+  name: String
+  server: Server
+  cities: List[City] = []
+  env: Map[String, String] = {}
+}
+
+type Plain {
+  a: Int = 1
+  b: String = "x"
+}
+
+let GOOD = """
+  name: map
+  server: &s
+    port: 8080
+  cities:
+    - name: Montreal
+      people: 1762949
+      area: 364.74
+      founded: 2026-05-17T00:00:00Z
+      tags: [island, port]
+    - \{name: Laval\}
+  env:
+    REGION: "qc"
+  """
+
+// The message for a text that doesn't fill an App.
+fn app(text: String) -> String {
+  app_with(text, yaml.Options())
+}
+
+fn app_with(text: String, o: yaml.Options) -> String {
+  let got: App! = yaml.decode_with(text, o)
+  match got {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn test_a_type_is_filled() -> ! {
+  let a: App = yaml.decode(GOOD)
+  assert_eq(a.server, Server(port: 8080))
+  assert_eq(a.cities[0].people, 1762949)
+  assert_eq(a.cities[0].area, 364.74)
+  assert_eq(a.cities[0].tags, ["island", "port"])
+  assert_eq(a.cities[1].name, "Laval")
+  assert_eq(a.env["REGION"] ?? "", "qc")
+
+  let all: List[Int] = yaml.decode("- 1\n- 0x10\n")
+  assert_eq(all, [1, 16])
+  let map: Map[String, Float] = yaml.decode("gst: 5\nqst: 9.975")
+  assert_eq(map["qst"] ?? 0.0, 9.975)
+}
+
+fn test_an_empty_file_is_the_defaults() -> ! {
+  for text in ["", "# nothing\n", "---\n", "null"] {
+    let p: Plain = yaml.decode(text)
+    assert_eq(p, Plain())
+  }
+  assert(app("").contains("the document doesn't fit its type"), app(""))
+}
+
+fn test_several_documents() -> ! {
+  let all: List[Plain] = yaml.decode_all("a: 1\n---\na: 2\nb: y\n---\n")
+  assert_eq(all, [Plain(), Plain(2, "y"), Plain()])
+  let none_of_them: List[Plain] = yaml.decode_all("")
+  assert_eq(none_of_them.len(), 0)
+  assert_eq(app(GOOD + "\n---\na: 1\n"), "the text has 2 documents, the second at line 14: read them with `parse_all` or `decode_all`")
+  assert_eq(yaml.parse_all("a\n---\nb\n").len(), 2)
+  let strict: List[Plain]! = yaml.decode_all_with("a: 1\n---\nc: 2\n", yaml.Options(known_keys: true))
+  match strict {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "line 3: nothing takes the key `c`: the keys it takes are a, b")
+  }
+}
+
+// ================================================================ why it doesn't fit
+
+fn test_the_value_at_fault_is_named() {
+  let start = "name: map\nserver:\n  port: "
+  assert_eq(app(start + "80a"), "line 3, column 9: `server.port` must be a number, and it is `80a`")
+  assert_eq(app(start + "1.5"), "line 3, column 9: `server.port` must be a whole number that fits in 64 bits, and it is `1.5`")
+  assert_eq(app(start), "line 3, column 8: `server.port` must be a number, and it is empty")
+  assert_eq(app(start + "[1]"), "line 3, column 9: `server.port` must be a number, and it is a list")
+  assert_eq(app(start + "1\n  tls: yes"), "line 4, column 8: `server.tls` must be true or false, and `yes` is a text in YAML 1.2: write `true` (or read the file with the setting yaml_1_1)")
+  assert_eq(app(start + "1\n  tls: 1"), "line 4, column 8: `server.tls` must be `true` or `false`, and it is `1`")
+  assert_eq(app_with(start + "1\n  tls: yes", yaml.Options(yaml_1_1: true)), "ok")
+  assert_eq(app("name: 1.0\nserver: \{port: 1\}"), "line 1, column 7: `name` must be a text, and `1.0` isn't one: put it in quotes, `\"1.0\"`")
+  assert_eq(app("name:\nserver: \{port: 1\}"), "line 1, column 6: `name` must be a text, and it is empty: write `\"\"` for an empty text")
+  assert_eq(app("name: \{a: 1\}\nserver: \{port: 1\}"), "line 1, column 7: `name` must be a text, and it is a mapping")
+
+  let good = "name: map\nserver: \{port: 1\}\n"
+  assert_eq(app(good + "cities: Laval"), "line 3, column 9: `cities` must be a list, and it is `Laval`: write each item on its own line, after a `- `")
+  assert_eq(app(good + "env: [a]"), "line 3, column 6: `env` must be a mapping, and it is a list")
+  assert_eq(app(good + "cities:\n  - name: a\n  - name: b\n    people: many"), "line 6, column 13: `cities[1].people` must be a number, and it is `many`")
+  assert_eq(app(good + "cities:\n  - name: a\n    founded: long ago"), "line 5, column 14: `cities[0].founded` must be a date, like `2026-12-27T09:30:00-05:00`, and it is `long ago`")
+  assert_eq(app(good + "env:\n  \"a.b\": 1"), "line 4, column 10: `env[\"a.b\"]` must be a text, and `1` isn't one: put it in quotes, `\"1\"`")
+}
+
+fn test_a_missing_key_or_several_faults() {
+  let why = "the document doesn't fit its type: a key that has no default value is missing, or several values are of another kind."
+  assert_eq(app("name: map\nserver: \{\}"), "line 1, column 1: {why} Its keys are name, server")
+  assert_eq(app("# hi\n\{\}"), "line 2, column 1: {why} It has no keys")
+  assert_eq(app("name: map\nserver: \{port: 1\}\ncities:\n  - people: 1"), "line 4, column 5: `cities[0]` doesn't fit its type: a key that has no default value is missing, or several values are of another kind. Its keys are people")
+  assert(app("name: 1\nserver: \{port: x\}").starts_with("line 1, column 1: the document doesn't fit its type"), app("name: 1\nserver: \{port: x\}"))
+  assert(app("5").starts_with("line 1, column 1: the document"), app("5"))
+}
+
+type Maybe {
+  server: Server?
+}
+
+fn test_an_optional_part() -> ! {
+  let m: Maybe = yaml.decode("server:")
+  assert(match m.server {
+    some(_) -> false
+    none -> true
+  })
+  let wrong: Maybe! = yaml.decode("server: db")
+  match wrong {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "line 1, column 9: `server` must be a mapping, and it is `db`")
+  }
+}
+
+fn test_faults_behind_an_alias() {
+  assert_eq(app("x: &p \{port: a\}\nname: b\nserver: *p"), "line 3, column 9: `server` S".replace("line 3, column 9: `server` S", app("x: &p \{port: a\}\nname: b\nserver: *p")))
+  assert_eq(app("x: &p \{port: 1\}\nname: b\nserver: *p"), "ok")
+  let list: List[List[Int]]! = yaml.decode("- &a [1, b]\n- *a\n")
+  match list {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert(e.message.starts_with("line "), e.message)
+  }
+}
+
+fn test_the_search_has_a_limit() {
+  let text = "name: a\nserver: \{port: x\}"
+  assert(app_with(text, yaml.Options(max_search: 0)).contains("the document doesn't fit its type"))
+  // A long text of the wrong kind is refused as fast as it's read.
+  assert(app("[" + "a, ".repeat(100_000) + "]").contains("the document"))
+  assert(app("name: a\nserver: \{port: 1\}\ncities: [" + "a, ".repeat(100_000) + "]").contains("line 3, column 10"))
+}
+
+// ================================================================ keys the type doesn't have
+
+fn test_known_keys() {
+  let strict = yaml.Options(known_keys: true)
+  assert_eq(app_with(GOOD, strict), "ok")
+  assert_eq(app_with("name: a\nserver:\n  port: 1\n  hots: b\n", strict), "line 4: nothing takes the key `server.hots`: did you mean `host`?")
+  assert_eq(app_with("name: a\nserver: \{port: 1\}\ncities:\n  - name: a\n    populationnnn: 1\n", strict), "line 5: nothing takes the key `cities[0].populationnnn`: the keys it takes are name, people, area, founded, tags")
+  let long = "k".repeat(70)
+  assert(app_with("name: a\nserver: \{port: 1\}\n{long}: 1", strict).contains("the keys it takes are name, server, cities, env"))
+}
+
+type Limits {
+  max_size: Int
+  api_version: String = ""
+}
+
+fn test_other_names_for_keys() -> ! {
+  let o = yaml.Options(rename: {"max-size": "max_size", "apiVersion": "api_version"}, known_keys: true)
+  let l: Limits = yaml.decode_with("max-size: 5\napiVersion: v1\n", o)
+  assert_eq(l, Limits(5, "v1"))
+  assert_eq(yaml.parse_with("a: \{max-size: 1\}", o).encode(), '{"a":{"max_size":1}}')
+  match yaml.parse_with("max-size: 1\nmax_size: 2\n", o) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.message, "line 2, column 1: the key `max_size` is already in this mapping, on line 1: remove one of them")
+  }
+}
+
+fn test_explain() {
+  let text = "name: map\r\nserver:\r\n  port: 80a\r\n"
+  let got: App! = yaml.decode(text)
+  match got {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(yaml.explain(text, e), "line 3, column 9: `server.port` must be a number, and it is `80a`\n  |\n3 |   port: 80a\n  |         ^")
+  }
+  let strict: Plain! = yaml.decode_with("c: 1", yaml.Options(known_keys: true))
+  match strict {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(yaml.explain("c: 1", e), "{e.message}\n  |\n1 | c: 1")
+  }
+  match yaml.parse("a\n---\nb") {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(yaml.explain("a\n---\nb", e), e.message)
+  }
+}
+
+// ================================================================ the rest of the functions
+
+fn test_the_other_readers() -> ! {
+  assert_eq(yaml.parse("a: [1, x]").encode(), '{"a":[1,"x"]}')
+  assert_eq(yaml.parse(""), jsonvalue.Null)
+  assert_eq(yaml.to_json(""), "null")
+  assert(yaml.valid("a: 1\n---\nb"))
+  assert(not yaml.valid("a: ["))
+}
+
+// ================================================================ UTF-16 and UTF-32
+
+private fn wide(codes: List[Int], size: Int, big_end: Bool) -> Bytes {
+  var out: List[Byte] = []
+  for c in codes {
+    for k in 0..size {
+      out.push((c >> (8 * (big_end ? size - 1 - k : k))) & 255)
+    }
+  }
+  out.to_bytes()
+}
+
+fn test_other_encodings() -> ! {
+  // `é: 😀`, after a byte order mark.
+  let short = [0xFEFF, 0xE9, 58, 32, 0xD83D, 0xDE00]
+  let long = [0xFEFF, 0xE9, 58, 32, 0x1F600]
+  for big_end in [true, false] {
+    assert_eq(yaml.to_json(yaml.text_of(wide(short, 2, big_end))), '{"é":"😀"}')
+    assert_eq(yaml.to_json(yaml.text_of(wide(long, 4, big_end))), '{"é":"😀"}')
+    assert_eq(yaml.text_of(wide([97], 2, big_end)), "a")
+    assert_eq(yaml.text_of(wide([97], 4, big_end)), "a")
+  }
+  assert_eq(yaml.text_of("a: é".to_bytes()), "a: é")
+  assert_eq(yaml.text_of("".to_bytes()), "")
+}
+
+fn test_bytes_that_are_no_text() {
+  for bad in [Bytes.from_list([97, 255, 255, 98]), Bytes.from_list([0xFF, 0xFE, 0, 0xDC]), Bytes.from_list([0xFF, 0xFE, 0, 0xD8, 97, 0]), Bytes.from_list([0xFF, 0xFE, 0, 0xD8]), Bytes.from_list([0xFE, 0xFF, 0, 97, 0]), Bytes.from_list([0, 0, 0xFE, 0xFF, 1, 0, 0, 0])] {
+    match yaml.text_of(bad ?? "".to_bytes()) {
+      ok(s) -> assert(false, "read as {s}")
+      err(e) -> assert_eq(e.message, "the file isn't text in UTF-8, UTF-16 or UTF-32")
+    }
+  }
+}

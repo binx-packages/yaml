@@ -1,0 +1,445 @@
+/*
+  yaml_write.bx: a `jsonvalue.Value` as YAML text. An inner part of the
+  yaml package: use `import yaml`.
+
+  Contents:
+    - the style
+    - blocks: lists and mappings over several lines
+    - flow: lists and mappings in brackets
+    - texts: plain, quoted or as a block
+*/
+
+import jsonvalue
+import yaml_parse
+import yaml_values
+
+// ================================================================ the style
+
+type Style {
+  // Spaces for each level, 1 to 9.
+  indent: Int
+  // `- ` indented under its key, or at the key's own column.
+  indent_lists: Bool
+  // Everything in brackets, on one line.
+  flow: Bool
+  // A list of plain values goes in brackets when that takes at most this
+  // many characters; 0 for never.
+  short_lists: Int
+  sort_keys: Bool
+  // "double" or "single": which quotes, when a text needs some.
+  quote: String
+  // Quotes around every text.
+  quote_all: Bool
+  // Texts of several lines as `|` blocks.
+  blocks: Bool
+  // How null is written: "null", "~" or "".
+  null_text: String
+  // Quotes for what a YAML 1.1 reader takes for something else: `no`,
+  // `1:30`, `2026-12-27`.
+  old_readers: Bool
+  // Other names for keys, by the name they have in the value.
+  rename: Map[String, String]
+}
+
+type Writer {
+  o: Style
+  out: List[Byte] = []
+
+  private var fn put(self, s: String) {
+    self.out.append(s.to_bytes())
+  }
+
+  // The rest of a line.
+  private var fn line(self, s: String, col: Int) {
+    if col >= 0 and s != "" {
+      self.out.push(32)
+    }
+    self.put(s)
+    self.out.push(10)
+  }
+
+  fn text(self) -> String {
+    self.out.to_bytes().to_string() ?? ""
+  }
+
+  /*
+    What follows a `-` or a key's `:`, from the space after it to the end
+    of its last line. `col`: the column of that `-` or key; -1 for a whole
+    document, which follows nothing. `item`: it's a `-`.
+  */
+  var fn after(self, v: jsonvalue.Value, col: Int, item: Bool) {
+    // A number, or a text of one line, is most of what there is.
+    match v {
+      Str(s) -> {
+        if not s.contains("\n") {
+          self.line(text(s, self.o, false), col)
+          return
+        }
+      }
+      Number(s) -> {
+        self.line(s, col)
+        return
+      }
+      _ -> {}
+    }
+    match one_line(v, self.o) {
+      some(line) -> {
+        self.line(line, col)
+        return
+      }
+      none -> {}
+    }
+    match v {
+      Str(s) -> {
+        self.put(col < 0 ? "" : " ")
+        self.put(block_text(s, col < 0 ? self.o.indent : col + self.o.indent, self.o.indent))
+      }
+      Arr(items) -> {
+        let at = col < 0 ? 0 : item ? col + 2 : self.o.indent_lists ? col + self.o.indent : col
+        self.put(col < 0 ? "" : item ? " " : "\n")
+        self.list(items, at, item)
+      }
+      Obj(f) -> {
+        let at = col < 0 ? 0 : item ? col + 2 : col + self.o.indent
+        self.put(col < 0 ? "" : item ? " " : "\n")
+        self.keys(f, at, item)
+      }
+      _ -> {}
+    }
+  }
+
+  // A list's lines at column `col`. `started`: the first is already on
+  // its line, after a `- `.
+  private var fn list(self, items: List[jsonvalue.Value], col: Int, started: Bool) {
+    let before = " ".repeat(col)
+    for i in 0..items.len() {
+      if i > 0 or not started {
+        self.put(before)
+      }
+      self.out.push(45)
+      self.after(items[i], col, true)
+    }
+  }
+
+  // A mapping's lines, the same way.
+  private var fn keys(self, f: jsonvalue.Fields, col: Int, started: Bool) {
+    let before = " ".repeat(col)
+    let order = self.o.sort_keys ? ordered(f) : []
+    for i in 0..f.len() {
+      let k = self.o.sort_keys ? order[i] : i
+      if i > 0 or not started {
+        self.put(before)
+      }
+      let name = key_text(f.name(k), self.o, false)
+      if name.len() > 1000 {
+        // A long key is on a line of its own.
+        self.put("? {name}\n{before}:")
+      } else {
+        self.put(name)
+        self.out.push(58)
+      }
+      self.after(f.value(k), col, false)
+    }
+  }
+}
+
+// A whole document, with the line break that ends it.
+fn document(v: jsonvalue.Value, o: Style) -> String {
+  var w = Writer(o)
+  w.after(v, -1, false)
+  w.text()
+}
+
+// The positions of a mapping's keys, in alphabetical order.
+private fn ordered(f: jsonvalue.Fields) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..f.len() {
+    out.push(i)
+  }
+  let names = f.names
+  out.sort_by(fn(i) => names[i])
+  out
+}
+
+// ================================================================ on one line
+
+// A value that goes on one line, or none for one that needs several.
+fn one_line(v: jsonvalue.Value, o: Style) -> String? {
+  if o.flow or v.is_array() and v.len() == 0 or v.is_object() and v.len() == 0 {
+    return flow(v, o)
+  }
+  match v {
+    Str(s) -> {
+      if o.blocks and is_block(s) {
+        return none
+      }
+      text(s, o, false)
+    }
+    Arr(items) -> {
+      for i in items {
+        if o.short_lists == 0 or i.is_array() or i.is_object() {
+          return none
+        }
+      }
+      let line = flow(v, o)
+      if line.len() > o.short_lists {
+        return none
+      }
+      line
+    }
+    Obj(_) -> none
+    Null -> o.null_text
+    _ -> v.encode()
+  }
+}
+
+// A value in brackets.
+fn flow(v: jsonvalue.Value, o: Style) -> String {
+  match v {
+    Str(s) -> text(s, o, true)
+    Arr(items) -> {
+      var parts: List[String] = []
+      for i in items {
+        parts.push(flow(i, o))
+      }
+      "[{parts.join(", ")}]"
+    }
+    Obj(f) -> {
+      var parts: List[String] = []
+      let order = o.sort_keys ? ordered(f) : []
+      for i in 0..f.len() {
+        let k = o.sort_keys ? order[i] : i
+        parts.push("{key_text(f.name(k), o, true)}: {flow(f.value(k), o)}")
+      }
+      "\{{parts.join(", ")}\}"
+    }
+    Null -> o.null_text == "" ? "null" : o.null_text
+    _ -> v.encode()
+  }
+}
+
+// ================================================================ texts
+
+// A key: on one line, and `<<` in quotes, which it isn't a merge in.
+fn key_text(name: String, o: Style, in_flow: Bool) -> String {
+  let s = o.rename.len() == 0 ? name : o.rename[name] ?? name
+  s == "<<" ? "\"<<\"" : text(s, o, in_flow)
+}
+
+// A value without the keys that hold nothing: null, "", [] or {}.
+fn without_empty(v: jsonvalue.Value) -> jsonvalue.Value {
+  match v {
+    Arr(items) -> {
+      var out: List[jsonvalue.Value] = []
+      for i in items {
+        out.push(without_empty(i))
+      }
+      jsonvalue.array(out)
+    }
+    Obj(f) -> {
+      var out = jsonvalue.empty_object()
+      for i in 0..f.len() {
+        let inner = without_empty(f.value(i))
+        if not is_empty(inner) {
+          out = out.with(f.name(i), inner)
+        }
+      }
+      out
+    }
+    _ -> v
+  }
+}
+
+private fn is_empty(v: jsonvalue.Value) -> Bool {
+  match v {
+    Null -> true
+    Str(s) -> s == ""
+    Arr(items) -> items.len() == 0
+    Obj(f) -> f.len() == 0
+    _ -> false
+  }
+}
+
+// A text on one line, in quotes when it needs them.
+fn text(s: String, o: Style, in_flow: Bool) -> String {
+  if not o.quote_all and is_plain(s, in_flow, o.old_readers) {
+    return s
+  }
+  if has_escapes(s) or s.contains("\n") {
+    return double(s)
+  }
+  let wants_single = o.quote == "single" or s.contains("\"") or s.contains("\\")
+  wants_single ? "'{s.replace("'", "''")}'" : double(s)
+}
+
+// Whether a text reads back as itself without quotes.
+fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
+  let n = s.len()
+  if n == 0 {
+    return false
+  }
+  let c = s.byte(0)
+  let next = n > 1 ? s.byte(1) : 32
+  if c == 45 or c == 63 or c == 58 {
+    // `-`, `?` and `:` start a text only with something right after them.
+    if yaml_parse.is_space(next) or s.starts_with("---") {
+      return false
+    }
+  } else if starts_special(c) or s.starts_with("...") {
+    return false
+  }
+  if s.byte(n - 1) == 32 or s.byte(n - 1) == 58 {
+    return false
+  }
+
+  for i in 0..n {
+    let b = s.byte(i)
+    // Small letters and spaces: nothing to look at.
+    if b > 96 and b < 123 or b == 32 {
+      continue
+    }
+    if b < 32 or b == 127 {
+      return false
+    }
+    // In brackets, other readers stop at a `:` or a `?` inside a text.
+    if in_flow and (yaml_parse.is_flow(b) or b == 58 or b == 63) {
+      return false
+    }
+    if b == 58 and s.byte(i + 1) == 32 or b == 35 and i > 0 and s.byte(i - 1) == 32 {
+      return false
+    }
+    // A space that can't be broken looks like a space: quotes show it.
+    if b >= 0xC2 and is_hidden(s, i) or b == 0xC2 and s.byte(i + 1) == 0xA0 {
+      return false
+    }
+  }
+  if yaml_values.plain_meaning(s, 0, n, old_readers) != yaml_values.TEXT {
+    return false
+  }
+  not old_readers or not is_old(s)
+}
+
+// A character no plain text starts with, or a space.
+private fn starts_special(c: Int) -> Bool {
+  c == 32 or c == 33 or c == 34 or c == 35 or c == 37 or c == 38 or c == 39 or c == 42 or c == 62 or c == 64 or c == 96 or c == 124 or yaml_parse.is_flow(c)
+}
+
+// What only YAML 1.1 takes for something else, besides its numbers and
+// its yes and no: `=`, `<<` and dates. (Its `y` and `n` stay as they are:
+// the readers in use take them for texts.)
+private fn is_old(s: String) -> Bool {
+  // Go's readers also take `.5_0` and `-0x1F` for numbers, and stop at a
+  // key that ends with `<<`.
+  let first = s.byte(0)
+  let signed = first == 43 or first == 45
+  let c = signed and s.len() > 1 ? s.byte(1) : first
+  if s == "=" or c == 46 and s.contains("_") or signed and c == 48 or s.contains("<<") {
+    return true
+  }
+  if s.len() < 8 or s.byte(4) != 45 {
+    return false
+  }
+  let parts = s.split("-")
+  parts.len() >= 3 and parts[0].len() == 4 and (parts[0].to_int() ?? -1) >= 0 and (parts[1].to_int() ?? -1) >= 0
+}
+
+// Whether the character at `i` can't be seen, so it's written as an
+// escape: U+0080 to U+009F, U+2028, U+2029 and U+FEFF.
+private fn is_hidden(s: String, i: Int) -> Bool {
+  let c = s.byte(i)
+  if c == 0xC2 {
+    return s.byte(i + 1) < 0xA0
+  }
+  if c == 0xE2 {
+    return s.byte(i + 1) == 0x80 and (s.byte(i + 2) == 0xA8 or s.byte(i + 2) == 0xA9)
+  }
+  c == 0xEF and s.byte(i + 1) == 0xBB and s.byte(i + 2) == 0xBF
+}
+
+// Whether a text has characters that only an escape can write.
+private fn has_escapes(s: String) -> Bool {
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    if c < 32 and c != 10 and c != 9 or c == 127 or c >= 0xC2 and is_hidden(s, i) {
+      return true
+    }
+  }
+  false
+}
+
+// A text in double quotes.
+fn double(s: String) -> String {
+  var parts = ["\""]
+  var from = 0
+  var i = 0
+  while i < s.len() {
+    let c = s.byte(i)
+    let hidden = c >= 0xC2 and is_hidden(s, i)
+    if c >= 32 and c != 34 and c != 92 and c != 127 and not hidden {
+      i += 1
+      continue
+    }
+    parts.push(s.slice(from, i))
+    if hidden {
+      let code = c == 0xC2 ? s.byte(i + 1) : c == 0xE2 ? 0x2000 + s.byte(i + 2) - 0x80 : 0xFEFF
+      parts.push("\\u" + hex(code >> 8) + hex(code & 255))
+      i += c == 0xC2 ? 2 : 3
+    } else {
+      parts.push(match c {
+        34 -> "\\\""
+        92 -> "\\\\"
+        10 -> "\\n"
+        9 -> "\\t"
+        13 -> "\\r"
+        0 -> "\\0"
+        _ -> "\\x" + hex(c)
+      })
+      i += 1
+    }
+    from = i
+  }
+  parts.push(s.slice(from, s.len()))
+  parts.push("\"")
+  parts.join("")
+}
+
+private fn hex(n: Int) -> String {
+  let digits = "0123456789ABCDEF"
+  digits.slice(n >> 4, (n >> 4) + 1) + digits.slice(n & 15, (n & 15) + 1)
+}
+
+// ---------------------------------------------------------------- blocks
+
+// Whether a text goes in a `|` block: it has several lines, something
+// besides line breaks, and nothing that needs an escape. Go's readers lose
+// a space at its very end, or refuse a tab at its start: quotes then.
+fn is_block(s: String) -> Bool {
+  if not s.contains("\n") or s.trim() == "" or has_escapes(s) {
+    return false
+  }
+  not s.ends_with(" ") and not s.starts_with("\t") and not s.contains("\n\t")
+}
+
+// A text as `|`, its lines at column `col`, `step` more than its parent's.
+fn block_text(s: String, col: Int, step: Int) -> String {
+  let ends = s.ends_with("\n\n") ? "+" : s.ends_with("\n") ? "" : "-"
+  let body = ends == "-" ? s : s.slice(0, s.len() - 1)
+  let lines = body.split("\n")
+  var first = 0
+  while lines[first] == "" {
+    first += 1
+  }
+  // When the text itself starts with spaces, the `|` says where it starts.
+  let digit = lines[first].starts_with(" ") ? "{step}" : ""
+
+  let before = " ".repeat(col)
+  var parts = ["|{digit}{ends}\n"]
+  for line in lines {
+    if line != "" {
+      parts.push(before)
+      parts.push(line)
+    }
+    parts.push("\n")
+  }
+  parts.join("")
+}

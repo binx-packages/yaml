@@ -1,0 +1,741 @@
+/*
+  yaml_values.bx: what a YAML tree means, as JSON text or as a
+  `jsonvalue.Value`. An inner part of the yaml package: use `import yaml`.
+
+  Contents:
+    - the rules
+    - texts: which are numbers, true, false or null
+    - numbers as JSON writes them
+    - keys: merges and duplicates
+    - aliases: how big they make a document
+    - a tree as a Value
+    - a tree as JSON text
+*/
+
+import jsonvalue
+import yaml_parse.{Tree}
+
+// ================================================================ the rules
+
+type Rules {
+  // `<<: *base` brings the keys of `base`.
+  merge: Bool
+  // YAML 1.1's words and numbers: `yes`, `off`, `0644`, `1_000`, `1:30`.
+  old: Bool
+  // A key written twice: "error", "first" or "last".
+  duplicates: String
+  // `.inf` and `.nan`, which JSON can't write: "error", "null" or "text".
+  non_finite: String
+  // How much the aliases may add, in bytes.
+  max_aliases: Int
+  max_depth: Int
+  // Other names for keys, by the name they have in the text.
+  rename: Map[String, String] = {}
+}
+
+// ================================================================ texts
+
+// What a scalar is.
+let TEXT = 0
+let NULL = 1
+let TRUE = 2
+let FALSE = 3
+// A number as JSON writes it, and one that needs another writing (0x1F, .5).
+let NUMBER = 4
+let ODD_NUMBER = 5
+let INFINITE = 6
+let MINUS_INFINITE = 7
+let NOT_A_NUMBER = 8
+// Not what its tag says: `!!int abc`.
+let MISFIT = -1
+
+let CORE = "tag:yaml.org,2002:"
+
+// What a scalar node is, with its tag if it has one.
+fn meaning(t: Tree, id: Int, old: Bool) -> Int {
+  let tag = t.nodes[id + yaml_parse.PROPS] == 0 ? "" : t.tag(id)
+  if tag == "" {
+    if t.style(id) != yaml_parse.PLAIN or t.nodes[id + yaml_parse.TEXT] != 0 {
+      return TEXT
+    }
+    return plain_meaning(t.s, t.start(id), t.end(id), old)
+  }
+
+  let text = t.text(id)
+  let got = plain_meaning(text, 0, text.len(), old or tag == CORE + "bool")
+  match tag {
+    "tag:yaml.org,2002:null" -> got == NULL ? NULL : MISFIT
+    "tag:yaml.org,2002:bool" -> got == TRUE or got == FALSE ? got : MISFIT
+    "tag:yaml.org,2002:int" -> (got == NUMBER or got == ODD_NUMBER) and is_whole(text) ? got : MISFIT
+    "tag:yaml.org,2002:float" -> got >= NUMBER ? got : MISFIT
+    _ -> TEXT
+  }
+}
+
+// What a tag asks for, when the text isn't that.
+private fn misfit(t: Tree, id: Int) -> ! {
+  let tag = t.tag(id)
+  let name = tag.slice(CORE.len(), tag.len())
+  let wanted = match name {
+    "null" -> "`null`, `~` or nothing"
+    "bool" -> "`true` or `false`"
+    "int" -> "a whole number"
+    _ -> "a number"
+  }
+  t.fail(t.start(id), "`!!{name}` needs {wanted}, and this is `{t.text(id)}`")?
+}
+
+// What the plain text between `from` and `to` is, by YAML 1.2's core schema.
+fn plain_meaning(s: String, from: Int, to: Int, old: Bool) -> Int {
+  let size = to - from
+  if size == 0 {
+    return NULL
+  }
+  let c = s.byte(from)
+  if c >= 48 and c <= 57 or c == 45 or c == 43 or c == 46 {
+    return number_meaning(s, from, to, old)
+  }
+  if size > 5 or c > 126 {
+    return TEXT
+  }
+  if c == 126 {
+    return size == 1 ? NULL : TEXT
+  }
+  // null, true, false, and in YAML 1.1 yes, no, on and off.
+  let low = c | 32
+  if low == 110 or low == 116 or low == 102 or old and (low == 121 or low == 111) {
+    return word_meaning(s.slice(from, to), old)
+  }
+  TEXT
+}
+
+private fn word_meaning(word: String, old: Bool) -> Int {
+  let first = word.slice(1, word.len())
+  if first != first.lower() and word != word.upper() {
+    return TEXT
+  }
+  match word.lower() {
+    "null" -> NULL
+    "true" -> TRUE
+    "false" -> FALSE
+    "yes" -> old ? TRUE : TEXT
+    "on" -> old ? TRUE : TEXT
+    "no" -> old ? FALSE : TEXT
+    "off" -> old ? FALSE : TEXT
+    _ -> TEXT
+  }
+}
+
+private fn number_meaning(s: String, from: Int, to: Int, old: Bool) -> Int {
+  var i = from
+  let signed = s.byte(i) == 45 or s.byte(i) == 43
+  var json = s.byte(i) != 43
+  if signed {
+    i += 1
+  }
+  let start = i
+  while i < to and is_digit(s.byte(i)) {
+    i += 1
+  }
+  let whole = i - start
+  if whole > 1 and s.byte(start) == 48 {
+    json = false
+  }
+
+  if i < to and s.byte(i) == 46 {
+    i += 1
+    let point = i
+    while i < to and is_digit(s.byte(i)) {
+      i += 1
+    }
+    if whole == 0 or i == point {
+      json = false
+    }
+    if whole == 0 and i == point {
+      return word_number(s, start, to, signed ? s.byte(from) : 0)
+    }
+  } else if whole == 0 {
+    return TEXT
+  }
+  if i < to and s.byte(i) | 32 == 101 {
+    i += 1
+    if i < to and (s.byte(i) == 45 or s.byte(i) == 43) {
+      i += 1
+    }
+    let power = i
+    while i < to and is_digit(s.byte(i)) {
+      i += 1
+    }
+    if i == power {
+      return old_number(s, from, to, old)
+    }
+  }
+  if i == to and not (old and whole > 1 and whole == to - start and s.byte(start) == 48) {
+    return json ? NUMBER : ODD_NUMBER
+  }
+
+  // 0x1F and 0o17.
+  if not signed and whole == 1 and s.byte(from) == 48 and i == from + 1 and to > from + 2 {
+    let base = s.byte(i) == 120 ? 16 : s.byte(i) == 111 ? 8 : 0
+    if base > 0 and all_digits(s, i + 1, to, base) {
+      return to - i > MAX_DIGITS ? TEXT : ODD_NUMBER
+    }
+  }
+  old_number(s, from, to, old)
+}
+
+// A number in base 8 or 16 longer than this is read as text.
+let MAX_DIGITS = 256
+
+// `.inf` and `.nan`, whose `.` is at `at`.
+private fn word_number(s: String, at: Int, to: Int, sign: Int) -> Int {
+  if to - at != 4 {
+    return TEXT
+  }
+  let word = s.slice(at + 1, to)
+  if word == "inf" or word == "Inf" or word == "INF" {
+    return sign == 45 ? MINUS_INFINITE : INFINITE
+  }
+  sign == 0 and (word == "nan" or word == "NaN" or word == "NAN") ? NOT_A_NUMBER : TEXT
+}
+
+private fn old_number(s: String, from: Int, to: Int, old: Bool) -> Int {
+  old and old_digits(s.slice(from, to)) != "" ? ODD_NUMBER : TEXT
+}
+
+private fn all_digits(s: String, from: Int, to: Int, base: Int) -> Bool {
+  for i in from..to {
+    let d = yaml_parse.hex_digit(s.byte(i))
+    if d < 0 or d >= base {
+      return false
+    }
+  }
+  from < to
+}
+
+private fn is_digit(c: Int) -> Bool {
+  c >= 48 and c <= 57
+}
+
+// Whether a number's text has no fraction and no exponent.
+fn is_whole(text: String) -> Bool {
+  if text.starts_with("0x") {
+    return true
+  }
+  not text.contains(".") and not text.contains("e") and not text.contains("E")
+}
+
+// ================================================================ numbers as JSON writes them
+
+/*
+  A number's text in JSON: `+1.` is "1.0", `.5` is "0.5", `007` is "7",
+  `0x1F` is "31". `old`: `0644` is 420, `0b101` is 5, `1_000` is 1000 and
+  `1:30` is 90, as in YAML 1.1.
+*/
+fn number_text(text: String, old: Bool) -> String {
+  if old {
+    let digits = old_digits(text)
+    if digits != "" {
+      return digits
+    }
+  }
+  if text.starts_with("0x") {
+    return in_base_ten(text.slice(2, text.len()), 16)
+  }
+  if text.starts_with("0o") {
+    return in_base_ten(text.slice(2, text.len()), 8)
+  }
+
+  let minus = text.starts_with("-")
+  var i = minus or text.starts_with("+") ? 1 : 0
+  while i + 1 < text.len() and text.byte(i) == 48 and is_digit(text.byte(i + 1)) {
+    i += 1
+  }
+  var rest = text.slice(i, text.len())
+  if rest.starts_with(".") {
+    rest = "0" + rest
+  }
+  let point = rest.find(".") ?? -1
+  if point >= 0 and (point + 1 == rest.len() or not is_digit(rest.byte(point + 1))) {
+    rest = rest.slice(0, point + 1) + "0" + rest.slice(point + 1, rest.len())
+  }
+  minus ? "-" + rest : rest
+}
+
+// Digits of another base as a decimal number, of any size.
+private fn in_base_ten(digits: String, base: Int) -> String {
+  // Groups of nine decimal digits, the smallest first.
+  var groups = [0]
+  for i in 0..digits.len() {
+    var carry = yaml_parse.hex_digit(digits.byte(i))
+    for k in 0..groups.len() {
+      let v = groups[k] * base + carry
+      groups[k] = v % 1_000_000_000
+      carry = v / 1_000_000_000
+    }
+    if carry > 0 {
+      groups.push(carry)
+    }
+  }
+  var parts = ["{groups[groups.len() - 1]}"]
+  for k in 1..groups.len() {
+    parts.push("{groups[groups.len() - 1 - k]}".pad_left(9, "0"))
+  }
+  parts.join("")
+}
+
+// A number only YAML 1.1 has, in base ten; "" when it isn't one.
+fn old_digits(text: String) -> String {
+  let minus = text.starts_with("-")
+  let from = minus or text.starts_with("+") ? 1 : 0
+  let bare = text.slice(from, text.len()).replace("_", "")
+  let n = bare.len()
+  if n == 0 or n > MAX_DIGITS or not is_digit(bare.byte(0)) {
+    return ""
+  }
+  let sign = minus ? "-" : ""
+
+  if bare.contains(":") {
+    var total = 0
+    let parts = bare.split(":")
+    if parts.len() > 8 {
+      return ""
+    }
+    for k in 0..parts.len() {
+      let p = parts[k]
+      if p == "" or p.len() > (k == 0 ? 6 : 2) or not all_digits(p, 0, p.len(), 10) or k > 0 and p.len() == 2 and p.byte(0) > 53 {
+        return ""
+      }
+      total = total * 60 + (p.to_int() ?? 0)
+    }
+    return "{sign}{total}"
+  }
+  if n > 2 and bare.starts_with("0b") and all_digits(bare, 2, n, 2) {
+    return sign + in_base_ten(bare.slice(2, n), 2)
+  }
+  if n > 1 and bare.byte(0) == 48 and all_digits(bare, 1, n, 8) {
+    return sign + in_base_ten(bare, 8)
+  }
+  if text.contains("_") {
+    let got = number_meaning(bare, 0, n, false)
+    return got == NUMBER or got == ODD_NUMBER ? sign + number_text(bare, false) : ""
+  }
+  ""
+}
+
+// ================================================================ keys
+
+// A mapping's keys and the nodes of its values, merges done.
+type Entries {
+  names: List[String] = []
+  vals: List[Int] = []
+  index: Map[String, Int] = {}
+}
+
+// Where `name` is among the keys, or -1.
+private fn place(e: Entries, name: String) -> Int {
+  if e.index.len() > 0 {
+    return e.index[name] ?? -1
+  }
+  for i in 0..e.names.len() {
+    if e.names[i] == name {
+      return i
+    }
+  }
+  -1
+}
+
+/*
+  The keys of mapping `id`, in their order. `<<` is replaced by what it
+  brings; a key the mapping has itself wins over one that is brought, and
+  the first of `<<: [*a, *b]` over the next.
+*/
+fn entries(t: Tree, id: Int, rules: Rules) -> Entries! {
+  var e = Entries()
+  // Whether each key came from a `<<`.
+  var brought: List[Bool] = []
+  var merged = false
+  var k = t.child(id)
+  while k != 0 {
+    let v = t.next(k)
+    if rules.merge and is_merge(t, k) {
+      if merged and rules.duplicates == "error" {
+        t.fail(t.whole_start(k), "`<<` is twice in this mapping: write one, with a list: `<<: [*first, *second]`")?
+      }
+      merged = true
+      for source in merge_sources(t, v) {
+        let more = entries(t, source, rules)
+        for i in 0..more.names.len() {
+          if place(e, more.names[i]) < 0 {
+            e.names.push(more.names[i])
+            e.vals.push(more.vals[i])
+            brought.push(true)
+            if e.index.len() > 0 {
+              e.index[more.names[i]] = e.names.len() - 1
+            } else if e.names.len() >= jsonvalue.INDEX_AT {
+              e.index = index_of(e.names)
+            }
+          }
+        }
+      }
+      k = t.next(v)
+      continue
+    }
+
+    let name = key_name(t, k, rules)
+    let at = place(e, name)
+    if at < 0 {
+      e.names.push(name)
+      e.vals.push(v)
+      brought.push(false)
+      if e.index.len() > 0 {
+        e.index[name] = e.names.len() - 1
+      } else if e.names.len() >= jsonvalue.INDEX_AT {
+        e.index = index_of(e.names)
+      }
+    } else if brought[at] {
+      e.vals[at] = v
+      brought[at] = false
+    } else if rules.duplicates == "last" {
+      e.vals[at] = v
+    } else if rules.duplicates != "first" {
+      let first = first_key(t, id, name, rules)
+      t.fail(t.whole_start(k), "the key `{name}` is already in this mapping, on line {yaml_parse.line_of(t.s, t.start(first))}: remove one of them")?
+    }
+    k = t.next(v)
+  }
+  e
+}
+
+private fn index_of(names: List[String]) -> Map[String, Int] {
+  var m: Map[String, Int] = {}
+  for i in 0..names.len() {
+    m[names[i]] = i
+  }
+  m
+}
+
+// The first key of a mapping with that name.
+private fn first_key(t: Tree, id: Int, name: String, rules: Rules) -> Int! {
+  var k = t.child(id)
+  while key_name(t, k, rules) != name {
+    k = t.next(t.next(k))
+  }
+  k
+}
+
+// Whether a key is `<<`, without quotes.
+fn is_merge(t: Tree, k: Int) -> Bool {
+  if t.kind(k) != yaml_parse.SCALAR or t.end(k) - t.start(k) != 2 or t.style(k) != yaml_parse.PLAIN {
+    return false
+  }
+  let tag = t.tag(k)
+  t.s.byte(t.start(k)) == 60 and t.s.byte(t.start(k) + 1) == 60 and (tag == "" or tag == CORE + "merge")
+}
+
+// The mappings that a `<<` brings.
+fn merge_sources(t: Tree, v: Int) -> List[Int]! {
+  let real = t.real(v)
+  if t.kind(real) == yaml_parse.MAPPING {
+    return [real]
+  }
+  var out: List[Int] = []
+  var item = t.kind(real) == yaml_parse.SEQUENCE ? t.child(real) : 0
+  if item == 0 and t.kind(real) != yaml_parse.SEQUENCE {
+    t.fail(t.whole_start(v), "`<<` brings the keys of a mapping: write `<<: *name`, or `\"<<\"` in quotes for a key of that name")?
+  }
+  while item != 0 {
+    if t.kind(t.real(item)) != yaml_parse.MAPPING {
+      t.fail(t.whole_start(item), "`<<` takes mappings only, and this isn't one")?
+    }
+    out.push(t.real(item))
+    item = t.next(item)
+  }
+  out
+}
+
+// A key as text: JSON has no other keys. `1: a` has the key "1".
+fn key_name(t: Tree, k: Int, rules: Rules) -> String! {
+  let real = t.real(k)
+  if t.kind(real) != yaml_parse.SCALAR {
+    t.fail(t.whole_start(k), "a list or a mapping can't be a key here: use a text, or read the file with `yaml.open`, whose `pairs()` gives any key")?
+  }
+  let name = t.text(real)
+  rules.rename.len() == 0 ? name : rules.rename[name] ?? name
+}
+
+// ================================================================ aliases
+
+/*
+  How much bigger the aliases make a document, without writing it out:
+  nine lines can stand for a billion values ("billion laughs"). Each
+  value counts for its text and 8 bytes more.
+*/
+private type Measure {
+  t: Tree
+  depth: Int = 0
+  size: Int = 0
+  // The size and the depth of what each alias stands for, by node.
+  sizes: Map[Int, Int] = {}
+  depths: Map[Int, Int] = {}
+  added: Int = 0
+  // How deep this looks now, and how deep it may.
+  level: Int = 0
+  most: Int = 0
+
+  // Leaves the size of `id` in `size` and its depth in `depth`.
+  var fn node(self, id: Int) {
+    let kind = self.t.kind(id)
+    if self.level > self.most {
+      // Deep enough to be refused: no need to look further.
+      self.depth = self.level
+      return
+    }
+    if kind == yaml_parse.SCALAR {
+      self.size = self.t.end(id) - self.t.start(id) + 8
+      self.depth = 0
+      return
+    }
+    if kind == yaml_parse.ALIAS {
+      let target = self.t.child(id)
+      if not self.sizes.has(target) {
+        self.level += 1
+        self.node(target)
+        self.level -= 1
+        self.sizes[target] = self.size
+        self.depths[target] = self.depth
+      }
+      self.size = self.sizes[target] ?? 0
+      self.depth = self.depths[target] ?? 0
+      self.added = clamped(self.added + self.size)
+      return
+    }
+
+    var size = 8
+    var depth = 0
+    var c = self.t.child(id)
+    self.level += 1
+    while c != 0 {
+      self.node(c)
+      size = clamped(size + self.size)
+      depth = self.depth > depth ? self.depth : depth
+      c = self.t.next(c)
+    }
+    self.level -= 1
+    self.size = size
+    self.depth = depth + 1
+  }
+}
+
+// Sizes stop here: past it, only "too big" matters.
+let HUGE = 1_000_000_000_000_000
+
+private fn clamped(n: Int) -> Int {
+  n > HUGE ? HUGE : n
+}
+
+// Refuses a node whose aliases stand for too much.
+fn check_aliases(t: Tree, id: Int, rules: Rules) -> ! {
+  if t.aliases == 0 {
+    return
+  }
+  var m = Measure(t)
+  m.most = rules.max_depth * 2 + 2
+  m.node(id)
+  // What the aliases inside what an alias stands for add is in its size.
+  if rules.max_aliases > 0 and m.added > rules.max_aliases {
+    return Invalid("the aliases of this document stand for more than {rules.max_aliases} bytes, the limit (the setting is max_aliases)")
+  }
+  if m.depth > rules.max_depth {
+    return Invalid("with its aliases, this document has {m.depth} levels, more than the limit of {rules.max_depth} (the setting is max_depth)")
+  }
+}
+
+// ================================================================ a tree as a Value
+
+fn value(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
+  check_aliases(t, id, rules)?
+  build(t, id, rules)
+}
+
+private fn build(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
+  let kind = t.kind(id)
+  if kind == yaml_parse.SCALAR {
+    return scalar(t, id, rules)
+  }
+  if kind == yaml_parse.ALIAS {
+    return build(t, t.child(id), rules)
+  }
+  if kind == yaml_parse.SEQUENCE {
+    var items: List[jsonvalue.Value] = []
+    var c = t.child(id)
+    while c != 0 {
+      items.push(build(t, c, rules))
+      c = t.next(c)
+    }
+    return jsonvalue.Arr(items)
+  }
+  let e = entries(t, id, rules)
+  var vals: List[jsonvalue.Value] = []
+  for v in e.vals {
+    vals.push(build(t, v, rules))
+  }
+  jsonvalue.Obj(jsonvalue.Fields(e.names, vals, e.index))
+}
+
+private fn scalar(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
+  let m = meaning(t, id, rules.old)
+  if m == TEXT {
+    return jsonvalue.Str(t.text(id))
+  }
+  if m == NUMBER {
+    return jsonvalue.Number(t.text(id))
+  }
+  if m == ODD_NUMBER {
+    return jsonvalue.Number(number_text(t.text(id), rules.old))
+  }
+  if m == NULL {
+    return jsonvalue.Null
+  }
+  if m == TRUE or m == FALSE {
+    return jsonvalue.Bool(m == TRUE)
+  }
+  if m == MISFIT {
+    misfit(t, id)?
+  }
+  not_finite(t, id, rules)
+}
+
+private fn not_finite(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
+  match rules.non_finite {
+    "null" -> jsonvalue.Null
+    "text" -> jsonvalue.Str(t.text(id))
+    _ -> {
+      let line = yaml_parse.line_of(t.s, t.start(id))
+      let column = yaml_parse.column_of(t.s, t.start(id))
+      let why = "`{t.text(id)}` can't be read here, as JSON has no such number: put it in quotes, or read it with `yaml.open`, whose `float()` gives it (the setting is non_finite)"
+      Invalid("line {line}, column {column}: {why}", {"line": "{line}", "column": "{column}"})
+    }
+  }
+}
+
+// ================================================================ a tree as JSON text
+
+/*
+  Writes JSON into one list of bytes, which is faster than a tree of
+  values when the text goes straight to `json.decode`.
+*/
+type JsonWriter {
+  t: Tree
+  rules: Rules
+  out: List[Byte] = []
+  // Where each value is in the JSON, for messages: node, start, end...
+  spots: List[Int] = []
+  tracked: Bool = false
+  failure: List[Error] = []
+
+  var fn write(self, node: Int) {
+    let id = self.t.real(node)
+    let from = self.out.len()
+    let at = self.spots.len()
+    if self.tracked {
+      self.spots.push(node)
+      self.spots.push(from)
+      self.spots.push(0)
+    }
+    let kind = self.t.kind(id)
+    if kind == yaml_parse.SCALAR {
+      self.scalar(id)
+    } else if kind == yaml_parse.SEQUENCE {
+      self.out.push(91)
+      var c = self.t.child(id)
+      while c != 0 {
+        self.write(c)
+        c = self.t.next(c)
+        if c != 0 {
+          self.out.push(44)
+        }
+      }
+      self.out.push(93)
+    } else {
+      self.mapping(id)
+    }
+    if self.tracked {
+      self.spots[at + 2] = self.out.len()
+    }
+  }
+
+  private var fn mapping(self, id: Int) {
+    match entries(self.t, id, self.rules) {
+      ok(e) -> {
+        self.out.push(123)
+        for i in 0..e.names.len() {
+          if i > 0 {
+            self.out.push(44)
+          }
+          self.quoted(e.names[i])
+          self.out.push(58)
+          self.write(e.vals[i])
+        }
+        self.out.push(125)
+      }
+      err(e) -> self.failure.push(e)
+    }
+  }
+
+  private var fn scalar(self, id: Int) {
+    let m = meaning(self.t, id, self.rules.old)
+    if m == TEXT {
+      self.quoted(self.t.text(id))
+    } else if m == NUMBER and self.t.style(id) == yaml_parse.PLAIN {
+      for i in self.t.start(id)..self.t.end(id) {
+        self.out.push(self.t.s.byte(i))
+      }
+    } else {
+      match scalar(self.t, id, self.rules) {
+        ok(v) -> self.out.append(v.encode().to_bytes())
+        err(e) -> self.failure.push(e)
+      }
+    }
+  }
+
+  // A text between `"`, with JSON's escapes.
+  private var fn quoted(self, s: String) {
+    self.out.push(34)
+    for i in 0..s.len() {
+      let c = s.byte(i)
+      if c >= 32 and c != 34 and c != 92 {
+        self.out.push(c)
+      } else if c == 34 or c == 92 {
+        self.out.push(92)
+        self.out.push(c)
+      } else if c == 10 or c == 9 or c == 13 {
+        // \n, \t and \r.
+        self.out.push(92)
+        self.out.push(c == 10 ? 110 : c == 9 ? 116 : 114)
+      } else {
+        self.out.append("\\u00".to_bytes())
+        self.out.push(48 + (c >> 4))
+        self.out.push((c & 15) < 10 ? 48 + (c & 15) : 87 + (c & 15))
+      }
+    }
+    self.out.push(34)
+  }
+}
+
+// A JSON text, and where each value is in it when `tracked`.
+type JsonText {
+  text: String
+  spots: List[Int]
+}
+
+fn json(t: Tree, id: Int, rules: Rules, tracked: Bool) -> JsonText! {
+  check_aliases(t, id, rules)?
+  var w = JsonWriter(t, rules)
+  w.tracked = tracked
+  w.write(id)
+  match w.failure.first() {
+    some(e) -> return e
+    none -> JsonText(w.out.to_bytes().to_string() ?? "", w.spots)
+  }
+}

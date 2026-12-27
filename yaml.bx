@@ -1,0 +1,808 @@
+/*
+  yaml: reads, changes and writes YAML.
+
+    import yaml
+
+    type Server {
+      host: String = "localhost"
+      port: Int
+    }
+
+    let server: Server = yaml.decode(text)           // your own type
+    let any = yaml.parse(text)                       // a jsonvalue.Value
+    print(yaml.encode(server))                       // YAML text
+
+    let doc = yaml.open(text)                        // keeps comments and layout
+      .set("server.port", 8080)
+      .remove("debug")
+    fs.write("app.yaml", doc.text())
+
+  It reads YAML 1.2 (core schema), passes the official YAML test suite, and
+  stops at limits on size, depth and aliases, so a hostile file can't take
+  the memory.
+
+  Contents:
+    - settings
+    - reading into your own type
+    - reading into a tree
+    - writing
+    - a document: reading and changing parts of a file
+    - a node
+    - text in UTF-16 and UTF-32
+
+  The work is in the files beside this one: yaml_parse (text to nodes),
+  yaml_values (nodes to values), yaml_fit (why a type isn't filled),
+  yaml_write (values to text) and yaml_edit (changes in place).
+*/
+
+import base64
+import json
+import jsonvalue
+import yaml_edit
+import yaml_fit
+import yaml_parse
+import yaml_values
+import yaml_write
+
+// ================================================================ settings
+
+// How a text is read.
+type Options {
+  // Refuse keys that the type doesn't have (`decode` only).
+  known_keys: Bool = false
+
+  // Read YAML 1.1's words and numbers too: yes, no, on and off are true
+  // and false, 0644 is 420, 0b101 is 5, 1_000 is 1000 and 1:30 is 90.
+  yaml_1_1: Bool = false
+
+  // Other names for keys, for those a field can't have:
+  // {"max-size": "max_size"}.
+  rename: Map[String, String] = {}
+
+  // `<<: *base` brings the keys of `base`. When false, `<<` is a key.
+  merge: Bool = true
+
+  // A key written twice in a mapping: "error", "first" or "last".
+  duplicates: String = "error"
+
+  // `.inf` and `.nan`, which JSON doesn't have: "error", "null" or "text".
+  non_finite: String = "error"
+
+  // The whole text at most this many bytes (0: no limit).
+  max_size: Int = 67_108_864
+
+  // Lists and mappings inside each other at most this deep.
+  max_depth: Int = 512
+
+  // What aliases may add to a document, in bytes (0: no limit).
+  max_aliases: Int = 10_000_000
+
+  // When a type isn't filled, how many bytes to try to find out why.
+  max_search: Int = 20_000_000
+}
+
+// How a value is written.
+type WriteOptions {
+  // Spaces for each level, 1 to 9.
+  indent: Int = 2
+
+  // Lists indented under their key, or at the key's own column.
+  indent_lists: Bool = true
+
+  // Everything in brackets, on one line.
+  flow: Bool = false
+
+  // A list of plain values goes in brackets when that takes at most this
+  // many characters: `[80, 443]`. 0: never.
+  short_lists: Int = 0
+
+  // Keys in alphabetical order instead of their own.
+  sort_keys: Bool = false
+
+  // The quotes for a text that needs some: "double" or "single".
+  quote: String = "double"
+
+  // Quotes around every text, needed or not.
+  quote_all: Bool = false
+
+  // Texts of several lines as `|` blocks, or in quotes with `\n`.
+  blocks: Bool = true
+
+  // How null is written: "null", "~" or "".
+  null_text: String = "null"
+
+  // Quotes for what YAML 1.1 readers take for something else: `no`, `1:30`.
+  old_readers: Bool = true
+
+  // Leaves out the keys whose value is null, "", [] or {}.
+  skip_empty: Bool = false
+
+  // Other names for keys: \{"max_size": "max-size"}.
+  rename: Map[String, String] = {}
+
+  // `---` before the document.
+  start: Bool = false
+}
+
+private fn rules(o: Options) -> yaml_values.Rules {
+  yaml_values.Rules(o.merge, o.yaml_1_1, o.duplicates, o.non_finite, o.max_aliases, o.max_depth, o.rename)
+}
+
+private fn style(o: WriteOptions) -> yaml_write.Style {
+  let indent = o.indent < 1 ? 1 : o.indent > 9 ? 9 : o.indent
+  yaml_write.Style(indent, o.indent_lists, o.flow, o.short_lists, o.sort_keys, o.quote, o.quote_all, o.blocks, o.null_text, o.old_readers, o.rename)
+}
+
+// The nodes of a text. Line breaks written as \r\n or \r count as \n.
+private fn read(text: String, o: Options) -> yaml_parse.Tree! {
+  let s = text.contains("\r") ? text.replace("\r\n", "\n").replace("\r", "\n") : text
+  yaml_parse.read(s, yaml_parse.Limits(o.max_size, o.max_depth))
+}
+
+// The one document of a text; 0 when it's empty.
+private fn only(t: yaml_parse.Tree) -> Int! {
+  if t.roots.len() > 1 {
+    let line = yaml_parse.line_of(t.s, t.start(t.roots[1]))
+    return Invalid("the text has {t.roots.len()} documents, the second at line {line}: read them with `parse_all` or `decode_all`")
+  }
+  t.roots.first() ?? 0
+}
+
+// ================================================================ reading into your own type
+
+/*
+  Fills the type its result goes to. Invalid when the text isn't YAML or
+  doesn't fit, with the line and the path of what's wrong.
+
+    let server: Server = yaml.decode(text)
+*/
+fn decode[T](text: String) -> T! {
+  decode_with(text, Options())
+}
+
+fn decode_with[T](text: String, o: Options) -> T! {
+  let t = read(text, o)
+  fill(t, only(t), o)
+}
+
+// Every document of a text, one after the other: `let all: List[Resource] = ...`.
+fn decode_all[T](text: String) -> List[T]! {
+  decode_all_with(text, Options())
+}
+
+fn decode_all_with[T](text: String, o: Options) -> List[T]! {
+  let t = read(text, o)
+  var out: List[T] = []
+  for root in t.roots {
+    let one: T = fill(t, root, o)
+    out.push(one)
+  }
+  out
+}
+
+private fn fill[T](t: yaml_parse.Tree, id: Int, o: Options) -> T! {
+  let written = id == 0 ? yaml_values.JsonText("null", []) : yaml_values.json(t, id, rules(o), false)
+  let got: T? = json.decode(written.text)
+  match got {
+    some(v) -> {
+      if o.known_keys and id != 0 {
+        yaml_fit.check_keys(t, id, id, jsonvalue.from(v), rules(o))?
+      }
+      v
+    }
+    none -> {
+      // An empty file gives a type whose fields all have a default.
+      let empty: T? = json.decode(written.text == "null" ? "\{\}" : "")
+      match empty {
+        some(v) -> v
+        none -> {
+          let again = id == 0 ? written : yaml_values.json(t, id, rules(o), true)
+          yaml_fit.why(t, id, again, o.max_search, fn(text) => fits(text, got))
+        }
+      }
+    }
+  }
+}
+
+// Whether a JSON text fills the type of `like`.
+private fn fits[T](text: String, _like: T?) -> Bool {
+  let v: T? = json.decode(text)
+  match v {
+    some(_) -> true
+    none -> false
+  }
+}
+
+/*
+  A failure with the line it's about, to show to a person:
+
+    line 3, column 9: `server.port` must be a number, and it is `80a`
+      |
+    3 |   port: 80a
+      |         ^
+*/
+fn explain(text: String, e: Error) -> String {
+  let line = (e.fields["line"] ?? "").to_int() ?? 0
+  let column = (e.fields["column"] ?? "").to_int() ?? 0
+  let rows = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  if line < 1 or line > rows.len() {
+    return e.message
+  }
+  let margin = " ".repeat("{line}".len())
+  let row = rows[line - 1].replace("\t", " ")
+  let mark = column > 0 ? "\n{margin} | {" ".repeat(column - 1)}^" : ""
+  "{e.message}\n{margin} |\n{line} | {row}{mark}"
+}
+
+// ================================================================ reading into a tree
+
+// Reads a text of any shape into a `jsonvalue.Value`.
+fn parse(text: String) -> jsonvalue.Value! {
+  parse_with(text, Options())
+}
+
+fn parse_with(text: String, o: Options) -> jsonvalue.Value! {
+  let t = read(text, o)
+  let root = only(t)
+  root == 0 ? jsonvalue.Null : yaml_values.value(t, root, rules(o))
+}
+
+// Every document of a text: those between `---` lines.
+fn parse_all(text: String) -> List[jsonvalue.Value]! {
+  parse_all_with(text, Options())
+}
+
+fn parse_all_with(text: String, o: Options) -> List[jsonvalue.Value]! {
+  let t = read(text, o)
+  var out: List[jsonvalue.Value] = []
+  for root in t.roots {
+    out.push(yaml_values.value(t, root, rules(o)))
+  }
+  out
+}
+
+// Whether a text is YAML, whatever its documents hold.
+fn valid(text: String) -> Bool {
+  match read(text, Options()) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+// YAML text as JSON text, on one line.
+fn to_json(text: String) -> String! {
+  let t = read(text, Options())
+  let root = only(t)
+  root == 0 ? "null" : yaml_values.json(t, root, rules(Options()), false).text
+}
+
+// ================================================================ writing
+
+/*
+  Any value as YAML text: numbers, texts, lists, Maps and your own types,
+  as `json.encode` takes them. Fields marked `#[Sensitive]` are written
+  "[hidden]"; `from_json(json.encode_with_secrets(v))` writes them.
+*/
+fn encode(value: Json) -> String {
+  written(value, WriteOptions())
+}
+
+fn encode_with(value: Json, o: WriteOptions) -> String {
+  written(value, o)
+}
+
+// A list as one document per item, each after a `---` line.
+fn encode_all(items: Json, o: WriteOptions) -> String {
+  var each = o
+  each.start = true
+  var parts: List[String] = []
+  for v in (jsonvalue.parse(items) catch jsonvalue.Null).items() {
+    parts.push(write_with(v, each))
+  }
+  parts.join("")
+}
+
+private fn written(text: String, o: WriteOptions) -> String {
+  write_with(jsonvalue.parse(text) catch jsonvalue.Null, o)
+}
+
+// JSON text as YAML text.
+fn from_json(text: String) -> String! {
+  write(jsonvalue.parse(text))
+}
+
+// A `jsonvalue.Value` as YAML text.
+fn write(v: jsonvalue.Value) -> String {
+  write_with(v, WriteOptions())
+}
+
+fn write_with(v: jsonvalue.Value, o: WriteOptions) -> String {
+  let text = yaml_write.document(o.skip_empty ? yaml_write.without_empty(v) : v, style(o))
+  o.start ? "---\n" + text : text
+}
+
+// ================================================================ a document: reading and changing parts of a file
+
+/*
+  A file open for changes. Each function that changes something gives a
+  changed copy, in which everything else is byte for byte what it was:
+  comments, blank lines, quotes and order.
+
+    let doc = yaml.open(fs.read("app.yaml")).set("server.port", 8080)
+
+  Paths are written `server.port`, `cities[0]`, `cities[-1]` (the last) or
+  `["a key.with dots"].x`; "" is the whole document.
+*/
+type Document {
+  tree: yaml_parse.Tree
+  options: Options
+  // How new parts are written; their indentation is the file's own.
+  style: WriteOptions
+  // The text as it was given, and whether something changed since.
+  given: String
+  changed: Bool = false
+  // Which document of the text the paths are about, from 0.
+  index: Int = 0
+
+  // The text, with the changes. Its line breaks are those it came with.
+  fn text(self) -> String {
+    if not self.changed {
+      return self.given
+    }
+    self.given.contains("\r\n") ? self.tree.s.replace("\n", "\r\n") : self.tree.s
+  }
+
+  // How many documents the text has.
+  fn count(self) -> Int {
+    self.tree.roots.len()
+  }
+
+  // The same text, with paths about document `i` (from 0).
+  fn document(self, i: Int) -> Document! {
+    if i < 0 or i >= self.count() {
+      return NotFound("there is no document {i}: the text has {yaml_parse.plural(self.count(), "document")}, from 0")
+    }
+    var d = self
+    d.index = i
+    d
+  }
+
+  // How new parts are written from here on.
+  fn with_style(self, style: WriteOptions) -> Document {
+    var d = self
+    d.style = style
+    d
+  }
+
+  // ---- reading
+
+  // The whole document as a node.
+  fn root(self) -> Node {
+    Node(self.tree, self.id(), 0, self.options)
+  }
+
+  // What is at a path: `doc.at("server.port").int() ?? 80`.
+  fn at(self, path: String) -> Node {
+    self.root().at(path)
+  }
+
+  fn has(self, path: String) -> Bool {
+    self.at(path).exists()
+  }
+
+  // The document as a `jsonvalue.Value`.
+  fn value(self) -> jsonvalue.Value! {
+    self.root().value()
+  }
+
+  // The document as your own type.
+  fn decode[T](self) -> T! {
+    fill(self.tree, self.id(), self.options)
+  }
+
+  // ---- changing
+
+  // Sets the value at a path. Mappings that are missing on the way are
+  // made; an anchor stays, and so do the quotes and the comment beside it.
+  fn set(self, path: String, value: Json) -> Document! {
+    self.set_value(path, jsonvalue.parse(value))
+  }
+
+  fn set_value(self, path: String, v: jsonvalue.Value) -> Document! {
+    self.changed_to(yaml_edit.set(self.tree, self.id(), path, self.clean(v), style(self.style)))
+  }
+
+  // Sets every key of `value` in the mapping at a path; mappings go into
+  // mappings, and the keys that `value` doesn't have stay as they are.
+  fn merge(self, path: String, value: Json) -> Document! {
+    self.merge_value(path, jsonvalue.parse(value))
+  }
+
+  fn merge_value(self, path: String, v: jsonvalue.Value) -> Document! {
+    if not v.is_object() or self.at(path).kind() != "mapping" {
+      return self.set_value(path, v)
+    }
+    var d = self
+    let keys = v.keys()
+    let items = v.items()
+    for i in 0..keys.len() {
+      d = d.merge_value(path + yaml_edit.quoted_step(keys[i]), items[i])
+    }
+    d
+  }
+
+  // Puts YAML as you wrote it at a path: an alias, an anchor, a tag.
+  fn set_yaml(self, path: String, text: String) -> Document! {
+    self.changed_to(yaml_edit.set_yaml(self.tree, self.id(), path, text, style(self.style)))
+  }
+
+  // Adds an item at the end of the list at a path, made if it's missing.
+  fn push(self, path: String, value: Json) -> Document! {
+    self.changed_to(yaml_edit.insert(self.tree, self.id(), path, none, self.clean(jsonvalue.parse(value)), style(self.style)))
+  }
+
+  // Adds an item before item `i` of the list at a path.
+  fn insert(self, path: String, i: Int, value: Json) -> Document! {
+    self.changed_to(yaml_edit.insert(self.tree, self.id(), path, i, self.clean(jsonvalue.parse(value)), style(self.style)))
+  }
+
+  // Removes a key or an item, with the comments right above and beside it.
+  fn remove(self, path: String) -> Document! {
+    self.changed_to(yaml_edit.remove(self.tree, self.id(), path, style(self.style)))
+  }
+
+  // Gives the key at a path another name.
+  fn rename(self, path: String, name: String) -> Document! {
+    self.changed_to(yaml_edit.rename(self.tree, self.id(), path, name, style(self.style)))
+  }
+
+  // Sets the comment at the end of a value's line; "" removes it.
+  fn set_comment(self, path: String, comment: String) -> Document! {
+    self.changed_to(yaml_edit.set_beside(self.tree, self.id(), path, comment))
+  }
+
+  // Sets the comment on the lines above a key or an item; "" removes it.
+  fn set_comment_above(self, path: String, comment: String) -> Document! {
+    self.changed_to(yaml_edit.set_above(self.tree, self.id(), path, comment))
+  }
+
+  // The node of the document that paths are about, 0 for an empty text.
+  private fn id(self) -> Int {
+    self.count() == 0 ? 0 : self.tree.roots[self.index]
+  }
+
+  private fn clean(self, v: jsonvalue.Value) -> jsonvalue.Value {
+    self.style.skip_empty ? yaml_write.without_empty(v) : v
+  }
+
+  private fn changed_to(self, text: String) -> Document! {
+    var d = self
+    d.tree = read(text, self.options)
+    d.changed = true
+    d
+  }
+}
+
+// Opens a text to read it by paths, or to change parts of it.
+fn open(text: String) -> Document! {
+  open_with(text, Options())
+}
+
+fn open_with(text: String, o: Options) -> Document! {
+  Document(tree: read(text, o), options: o, style: WriteOptions(), given: text)
+}
+
+// ================================================================ a node
+
+/*
+  One value of a document, with how it's written. A path that leads
+  nowhere gives a node too, which has no value: `at("x").int() ?? 0`.
+  An alias reads as what it stands for.
+*/
+type Node {
+  tree: yaml_parse.Tree
+  id: Int
+  parent: Int
+  options: Options
+
+  fn exists(self) -> Bool {
+    self.id != 0
+  }
+
+  // "mapping", "list", "text", "number", "bool", "null", or "missing".
+  fn kind(self) -> String {
+    let real = self.real()
+    let kind = self.tree.kind(real)
+    if real == 0 {
+      return "missing"
+    }
+    if kind != yaml_parse.SCALAR {
+      return kind == yaml_parse.MAPPING ? "mapping" : "list"
+    }
+    let m = self.meaning()
+    if m >= yaml_values.NUMBER {
+      return "number"
+    }
+    m == yaml_values.NULL ? "null" : m == yaml_values.TRUE or m == yaml_values.FALSE ? "bool" : "text"
+  }
+
+  // ---- the value
+
+  // A single value's text, whatever it is: `1.10` is "1.10". None for a
+  // list or a mapping.
+  fn text(self) -> String? {
+    if self.is_scalar() {
+      return self.tree.text(self.real())
+    }
+    none
+  }
+
+  fn int(self) -> Int? {
+    match self.number() {
+      some(v) -> v.as_int()
+      none -> none
+    }
+  }
+
+  // The nearest Float, `.inf` and `.nan` included.
+  fn float(self) -> Float? {
+    let m = self.meaning()
+    let infinite = 1e308 * 10.0
+    if m == yaml_values.INFINITE or m == yaml_values.MINUS_INFINITE {
+      return m == yaml_values.INFINITE ? infinite : -infinite
+    }
+    if m == yaml_values.NOT_A_NUMBER {
+      return infinite - infinite
+    }
+    match self.number() {
+      some(v) -> v.as_float()
+      none -> none
+    }
+  }
+
+  fn decimal(self) -> Decimal? {
+    match self.number() {
+      some(v) -> v.as_decimal()
+      none -> none
+    }
+  }
+
+  fn bool(self) -> Bool? {
+    let m = self.meaning()
+    if m != yaml_values.TRUE and m != yaml_values.FALSE {
+      return none
+    }
+    m == yaml_values.TRUE
+  }
+
+  // What a `!!binary` text holds: base64, over any number of lines.
+  fn bytes(self) -> Bytes? {
+    match self.text() {
+      some(s) -> base64.decode(s.replace("\n", "").replace(" ", ""))
+      none -> none
+    }
+  }
+
+  fn is_null(self) -> Bool {
+    self.kind() == "null"
+  }
+
+  // The node and all it holds as a `jsonvalue.Value`.
+  fn value(self) -> jsonvalue.Value! {
+    self.id == 0 ? jsonvalue.Null : yaml_values.value(self.tree, self.id, rules(self.options))
+  }
+
+  // The node as your own type: `let db: Database = doc.at("database").decode()`.
+  fn decode[T](self) -> T! {
+    fill(self.tree, self.id, self.options)
+  }
+
+  // ---- what it holds
+
+  // How many items a list has, or keys a mapping has; 0 for the others.
+  fn len(self) -> Int {
+    let n = yaml_edit.count(self.tree, self.real())
+    self.tree.kind(self.real()) == yaml_parse.MAPPING ? n / 2 : n
+  }
+
+  // What is at a path below this node.
+  fn at(self, path: String) -> Node {
+    var n = self
+    for step in yaml_edit.steps(path) catch[yaml_edit.Index(self.len())] {
+      let next = yaml_edit.place(self.tree, n.id, step, self.options.merge)
+      n.parent = next.map
+      n.id = next.id
+    }
+    n
+  }
+
+  // A list's items; [] for anything else.
+  fn items(self) -> List[Node] {
+    var out: List[Node] = []
+    let list = self.real()
+    if self.tree.kind(list) == yaml_parse.SEQUENCE {
+      var c = self.tree.child(list)
+      while c != 0 {
+        out.push(Node(self.tree, c, list, self.options))
+        c = self.tree.next(c)
+      }
+    }
+    out
+  }
+
+  // A mapping's keys and values as written, whatever the keys are; [] for
+  // anything else. A `<<` is one of the keys.
+  fn pairs(self) -> List[Pair] {
+    var out: List[Pair] = []
+    let map = self.real()
+    if self.tree.kind(map) == yaml_parse.MAPPING {
+      var k = self.tree.child(map)
+      while k != 0 {
+        let v = self.tree.next(k)
+        out.push(Pair(Node(self.tree, k, map, self.options), Node(self.tree, v, map, self.options)))
+        k = self.tree.next(v)
+      }
+    }
+    out
+  }
+
+  // ---- how it's written
+
+  // The line and the column it starts at, from 1.
+  fn line(self) -> Int {
+    yaml_parse.line_of(self.tree.s, self.tree.start(self.id))
+  }
+
+  fn column(self) -> Int {
+    yaml_parse.column_of(self.tree.s, self.tree.start(self.id))
+  }
+
+  // Its YAML, as it is in the text.
+  fn source(self) -> String {
+    self.tree.s.slice(self.tree.whole_start(self.id), self.tree.end(self.id))
+  }
+
+  // "plain", "single", "double", "literal" (`|`) or "folded" (`>`); for
+  // lists and mappings "block", or "flow" in brackets; "alias".
+  fn style(self) -> String {
+    let kind = self.tree.kind(self.id)
+    let style = self.tree.style(self.id)
+    if kind == yaml_parse.ALIAS {
+      return "alias"
+    }
+    if kind == yaml_parse.SCALAR {
+      return ["plain", "single", "double", "literal", "folded"][style]
+    }
+    style == yaml_parse.BLOCK ? "block" : "flow"
+  }
+
+  // Its tag, "!!int" or "!Ref"; the one its value has when none is written.
+  fn tag(self) -> String {
+    let tag = self.tree.tag(self.real())
+    if tag.starts_with(yaml_values.CORE) {
+      return "!!" + tag.slice(yaml_values.CORE.len(), tag.len())
+    }
+    if tag != "" {
+      return tag
+    }
+    match self.kind() {
+      "mapping" -> "!!map"
+      "list" -> "!!seq"
+      "text" -> "!!str"
+      "number" -> self.meaning() < yaml_values.INFINITE and yaml_values.is_whole(self.tree.text(self.real())) ? "!!int" : "!!float"
+      "bool" -> "!!bool"
+      _ -> "!!null"
+    }
+  }
+
+  // The name after its `&`, "" for none.
+  fn anchor(self) -> String {
+    self.tree.anchor(self.id)
+  }
+
+  // The name of the anchor an alias stands for, "" when it isn't an alias.
+  fn alias(self) -> String {
+    self.style() == "alias" ? self.source().slice(1, self.source().len()) : ""
+  }
+
+  // The comment at the end of its line, without the `#`; "" for none.
+  fn comment(self) -> String {
+    self.id == 0 ? "" : yaml_edit.beside(self.tree, self.id, self.parent)
+  }
+
+  // The comment on the lines right above it, "" for none.
+  fn comment_above(self) -> String {
+    self.id == 0 ? "" : yaml_edit.above(self.tree, self.id, self.parent)
+  }
+
+  // ---- inside
+
+  private fn real(self) -> Int {
+    self.tree.real(self.id)
+  }
+
+  private fn is_scalar(self) -> Bool {
+    self.tree.kind(self.real()) == yaml_parse.SCALAR
+  }
+
+  // What a single value is; MISFIT for the others.
+  private fn meaning(self) -> Int {
+    self.is_scalar() ? yaml_values.meaning(self.tree, self.real(), self.options.yaml_1_1) : yaml_values.MISFIT
+  }
+
+  private fn number(self) -> jsonvalue.Value? {
+    let m = self.meaning()
+    if m != yaml_values.NUMBER and m != yaml_values.ODD_NUMBER {
+      return none
+    }
+    jsonvalue.Number(yaml_values.number_text(self.tree.text(self.real()), self.options.yaml_1_1))
+  }
+}
+
+// A key and its value.
+type Pair {
+  key: Node
+  value: Node
+}
+
+// ================================================================ text in UTF-16 and UTF-32
+
+/*
+  A file's bytes as text: UTF-8, or UTF-16 and UTF-32 in either order,
+  with a byte order mark or without. Give the text to any function here.
+
+    let config: Config = yaml.decode(yaml.text_of(fs.read_bytes("app.yaml")))
+*/
+fn text_of(data: Bytes) -> String! {
+  // The zeros around the first character say how it's written.
+  let a = data.len() > 0 ? data.byte(0) : 32
+  let b = data.len() > 1 ? data.byte(1) : 32
+  let c = data.len() > 3 ? data.byte(2) : 32
+  let d = data.len() > 3 ? data.byte(3) : 32
+  if a == 0 and b == 0 {
+    return wide(data, 4, true)
+  }
+  if c == 0 and d == 0 and (b == 0 or a == 0xFF and b == 0xFE) {
+    return wide(data, 4, false)
+  }
+  if a == 0 or a == 0xFE and b == 0xFF {
+    return wide(data, 2, true)
+  }
+  if b == 0 or a == 0xFF and b == 0xFE {
+    return wide(data, 2, false)
+  }
+  match data.to_string() {
+    some(s) -> s
+    none -> Invalid("the file isn't text in UTF-8, UTF-16 or UTF-32")
+  }
+}
+
+// Text of 2 or 4 bytes per character, as UTF-8.
+private fn wide(data: Bytes, size: Int, big_end: Bool) -> String! {
+  var out: List[Byte] = []
+  // The first half of a character that UTF-16 writes as two.
+  var high = 0
+  var broken = data.len() % size != 0
+  for i in 0..data.len() / size {
+    var code = 0
+    for k in 0..size {
+      code = code * 256 + data.byte(i * size + (big_end ? k : size - 1 - k))
+    }
+    let is_low = code >= 0xDC00 and code < 0xE000
+    broken = broken or is_low != (high > 0) or code > 0x10FFFF
+    if code >= 0xD800 and code < 0xDC00 {
+      high = size == 2 ? code : 0
+      broken = broken or size == 4
+      continue
+    }
+    if high > 0 and is_low {
+      code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
+    }
+    high = 0
+    out.append(yaml_parse.char(broken ? 63 : code).to_bytes())
+  }
+  if broken or high > 0 {
+    return Invalid("the file isn't text in UTF-8, UTF-16 or UTF-32")
+  }
+  out.to_bytes().to_string() ?? ""
+}

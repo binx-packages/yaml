@@ -1,0 +1,967 @@
+/*
+  yaml_edit.bx: changes to one part of a YAML text that leave the rest
+  byte for byte. An inner part of the yaml package: use `import yaml`.
+
+  Every node knows where it is in the text, so each function here cuts out
+  the old part and writes the new one in its place, indented as the file
+  is. They give the new text; `yaml` reads it again.
+
+  Contents:
+    - paths
+    - finding a node
+    - rows and columns
+    - set
+    - push and insert
+    - remove and rename
+    - comments
+*/
+
+import jsonvalue
+import yaml_parse.{Tree}
+import yaml_values
+import yaml_write.{Style}
+
+// ================================================================ paths
+
+// One step of a path.
+enum Step {
+  Key(name: String)
+  Index(i: Int)
+}
+
+/*
+  The steps of `servers[0].port`, `servers.0.port`, `tags[-1]` (the last
+  one) or `["a key.with dots"].x`. "" has none: the whole document.
+*/
+fn steps(path: String) -> List[Step]! {
+  var out: List[Step] = []
+  let n = path.len()
+  var i = 0
+  var expects_key = true
+  while i < n {
+    let c = path.byte(i)
+    if c == 46 and not expects_key {
+      i += 1
+      expects_key = true
+      if i < n {
+        continue
+      }
+    }
+    if c == 91 {
+      let quote = i + 1 < n ? path.byte(i + 1) : 0
+      let quoted = quote == 34 or quote == 39
+      let close = find(path, quoted ? path.slice(i + 1, i + 2) + "]" : "]", i + 1 + (quoted ? 1 : 0))
+      if close < 0 {
+        bad_path(path)?
+      }
+      if quoted {
+        out.push(Key(path.slice(i + 2, close)))
+        i = close + 2
+      } else {
+        match path.slice(i + 1, close).to_int() {
+          some(k) -> out.push(Index(k))
+          none -> bad_path(path)?
+        }
+        i = close + 1
+      }
+      expects_key = false
+      continue
+    }
+    var end = i
+    while end < n and path.byte(end) != 46 and path.byte(end) != 91 {
+      end += 1
+    }
+    if end == i or not expects_key {
+      bad_path(path)?
+    }
+    out.push(Key(path.slice(i, end)))
+    i = end
+    expects_key = false
+  }
+  out
+}
+
+// A key as a step, whatever it holds: `["a.b"]`.
+fn quoted_step(name: String) -> String {
+  name.contains("\"]") ? "['{name}']" : "[\"{name}\"]"
+}
+
+private fn bad_path(path: String) -> ! {
+  return Invalid("`{path}` isn't a path: write `server.port`, `cities[0]`, `cities[-1]` or `[\"a key.with dots\"].x`")
+}
+
+private fn find(s: String, what: String, from: Int) -> Int {
+  match s.slice(from, s.len()).find(what) {
+    some(i) -> from + i
+    none -> -1
+  }
+}
+
+// ================================================================ finding a node
+
+// The value of a mapping's own key, 0 when it isn't there.
+private fn own(t: Tree, map: Int, name: String) -> Int {
+  var k = t.child(map)
+  while k != 0 {
+    let real = t.real(k)
+    if t.kind(real) == yaml_parse.SCALAR and t.text(real) == name {
+      return t.next(k)
+    }
+    k = t.next(t.next(k))
+  }
+  0
+}
+
+// A list's item, 0 when it isn't there; -1 is the last.
+fn item(t: Tree, list: Int, at: Int) -> Int {
+  var i = at < 0 ? at + count(t, list) : at
+  var c = i < 0 ? 0 : t.child(list)
+  while i > 0 and c != 0 {
+    c = t.next(c)
+    i -= 1
+  }
+  c
+}
+
+// How many items a list has, or how many keys and values a mapping has.
+fn count(t: Tree, id: Int) -> Int {
+  var n = 0
+  var c = t.child(id)
+  while c != 0 {
+    n += 1
+    c = t.next(c)
+  }
+  n
+}
+
+// Where a value is: its node and the mapping it's written in, 0 for none.
+type Place {
+  id: Int = 0
+  map: Int = 0
+}
+
+/*
+  A mapping's value for `name`, looked for in what its `<<` bring too, in
+  their order. Each mapping is looked in once: a hostile file can bring
+  the same one in a billion ways.
+*/
+private fn member(t: Tree, map: Int, name: String, merge: Bool) -> Place {
+  var todo = [map]
+  var seen: Map[Int, Bool] = {}
+  while todo.len() > 0 {
+    let here = todo[todo.len() - 1]
+    todo.truncate(todo.len() - 1)
+    let mine = own(t, here, name)
+    if mine != 0 {
+      return Place(mine, here)
+    }
+    if not merge or seen.has(here) {
+      continue
+    }
+    seen[here] = true
+
+    var brought: List[Int] = []
+    var k = t.child(here)
+    while k != 0 {
+      if yaml_values.is_merge(t, k) {
+        let sources = yaml_values.merge_sources(t, t.next(k)) catch[]
+        for source in sources {
+          brought.push(source)
+        }
+      }
+      k = t.next(t.next(k))
+    }
+    brought.reverse()
+    for source in brought {
+      todo.push(source)
+    }
+  }
+  Place()
+}
+
+// The node one step below `id`, 0 when it isn't there.
+fn below(t: Tree, id: Int, step: Step, merge: Bool) -> Int {
+  place(t, id, step, merge).id
+}
+
+fn place(t: Tree, id: Int, step: Step, merge: Bool) -> Place {
+  let real = t.real(id)
+  let kind = t.kind(real)
+  match step {
+    Key(name) -> {
+      if kind == yaml_parse.MAPPING {
+        return member(t, real, name, merge)
+      }
+      match name.to_int() {
+        some(i) -> Place(kind == yaml_parse.SEQUENCE ? item(t, real, i) : 0, real)
+        none -> Place()
+      }
+    }
+    Index(i) -> Place(kind == yaml_parse.SEQUENCE ? item(t, real, i) : 0, real)
+  }
+}
+
+// Where a path led.
+type Spot {
+  // The last node found, the list or mapping it's in (0 for the whole
+  // document), and how many steps were taken.
+  id: Int
+  parent: Int
+  taken: Int
+}
+
+/*
+  Follows a path for a change. An alias on the way stops it: a change
+  behind `*base` would also change every other place that uses `&base`.
+*/
+private fn walk(t: Tree, root: Int, path: List[Step], text: String) -> Spot! {
+  var id = root
+  var parent = 0
+  for i in 0..path.len() {
+    if t.kind(id) == yaml_parse.ALIAS {
+      let name = t.s.slice(t.start(id), t.end(id))
+      return Invalid("`{text}` goes through the alias `{name}` (line {yaml_parse.line_of(t.s, t.start(id))}): change it where `&{name.slice(1, name.len())}` is, or set the alias itself")
+    }
+    let next = below(t, id, path[i], false)
+    if next == 0 {
+      if i + 1 < path.len() and below(t, id, path[i], true) != 0 {
+        return Invalid("part of `{text}` comes from a `<<`: change it where it's written, or set all of it here")
+      }
+      return Spot(id, parent, i)
+    }
+    parent = id
+    id = next
+  }
+  Spot(id, parent, path.len())
+}
+
+// The same, for a path that must exist.
+private fn walk_all(t: Tree, root: Int, path: String) -> Spot! {
+  let all = steps(path)
+  let spot = walk(t, root, all, path)
+  if spot.taken < all.len() or root == 0 {
+    return NotFound("there is no `{path}` in this document")
+  }
+  spot
+}
+
+// ================================================================ rows and columns
+
+fn row_start(s: String, at: Int) -> Int {
+  var i = at
+  while i > 0 and s.byte(i - 1) != 10 {
+    i -= 1
+  }
+  i
+}
+
+fn row_end(s: String, at: Int) -> Int {
+  var i = at
+  while i < s.len() and s.byte(i) != 10 {
+    i += 1
+  }
+  i
+}
+
+// The start of the row after the one `at` is on, or the end of the text.
+private fn next_row(s: String, at: Int) -> Int {
+  let end = row_end(s, at)
+  end < s.len() ? end + 1 : end
+}
+
+// The column of a list's `-` or a mapping's keys; -1 for none.
+private fn column(t: Tree, id: Int) -> Int {
+  if id == 0 {
+    return -1
+  }
+  let at = t.entry(t.child(id))
+  at - row_start(t.s, at)
+}
+
+// Whether only blanks come before `at` on its row.
+private fn starts_row(s: String, at: Int) -> Bool {
+  yaml_parse.past_blanks(s, at, row_start(s, at)) == at
+}
+
+private fn is_flow(t: Tree, id: Int) -> Bool {
+  id != 0 and t.style(id) != yaml_parse.BLOCK
+}
+
+private fn cut(s: String, from: Int, to: Int, with: String) -> String {
+  s.slice(0, from) + with + s.slice(to, s.len())
+}
+
+// How the file is laid out, from the first list or mapping inside a mapping.
+fn style_of(t: Tree, base: Style) -> Style {
+  var o = base
+  var steps_seen = false
+  var lists_seen = false
+  var id = yaml_parse.WIDTH
+  while id < t.nodes.len() and not (steps_seen and lists_seen) {
+    if t.kind(id) == yaml_parse.MAPPING and t.style(id) == yaml_parse.BLOCK {
+      let col = column(t, id)
+      var k = t.child(id)
+      while k != 0 {
+        let v = t.next(k)
+        if t.kind(v) == yaml_parse.MAPPING and t.style(v) == yaml_parse.BLOCK and not steps_seen {
+          o.indent = clamped(column(t, v) - col)
+          steps_seen = true
+        }
+        if t.kind(v) == yaml_parse.SEQUENCE and t.style(v) == yaml_parse.BLOCK and not lists_seen {
+          let more = column(t, v) - col
+          o.indent_lists = more > 0
+          if more > 0 and not steps_seen {
+            o.indent = clamped(more)
+          }
+          lists_seen = true
+        }
+        k = t.next(v)
+      }
+    }
+    id += yaml_parse.WIDTH
+  }
+  o
+}
+
+private fn clamped(n: Int) -> Int {
+  n < 1 ? 1 : n > 9 ? 9 : n
+}
+
+// ================================================================ set
+
+// The text with the value at `path` set, and what's missing of the path made.
+fn set(t: Tree, root: Int, path: String, v: jsonvalue.Value, base: Style) -> String! {
+  let text = set_now(t, root, path, v, base)
+  if reads_back(t, root, text, steps(path), v, base) {
+    return text
+  }
+  set_now(t, root, path, v, in_quotes(base))
+}
+
+/*
+  Whether the text now has `v` at the end of a path. A `|` block takes the
+  comments and the empty lines that follow it when they're indented as it
+  is: the value then goes in quotes.
+*/
+private fn reads_back(t: Tree, root: Int, text: String, path: List[Step], v: jsonvalue.Value, base: Style) -> Bool! {
+  if not base.blocks or not v.encode().contains("\\n") {
+    return true
+  }
+  let again = yaml_parse.read(text, yaml_parse.Limits(0, 1_000_000))
+  var id = root_like(t, root, again)
+  for step in path {
+    id = below(again, id, step, false)
+  }
+  let rules = yaml_values.Rules(true, false, "last", "text", 0, 1_000_000)
+  yaml_values.value(again, id, rules).equals(v)
+}
+
+private fn in_quotes(base: Style) -> Style {
+  var o = base
+  o.blocks = false
+  o
+}
+
+private fn set_now(t: Tree, root: Int, path: String, v: jsonvalue.Value, base: Style) -> String! {
+  let o = style_of(t, base)
+  let all = steps(path)
+  if root == 0 {
+    let before = t.s == "" or t.s.ends_with("\n") ? t.s : t.s + "\n"
+    return before + yaml_write.document(nested(all, 0, v, path)?, o)
+  }
+
+  let spot = walk(t, root, all, path)
+  if spot.taken == all.len() {
+    let tag = t.tag(spot.id)
+    if tag == "" or keeps_tag(tag, v) {
+      return replace(t, spot, v, o)
+    }
+    let again = yaml_parse.read(without_tag(t, spot.id), yaml_parse.Limits(0, 1_000_000))
+    return set_now(again, root_like(t, root, again), path, v, base)
+  }
+  let kind = t.kind(spot.id)
+  if kind == yaml_parse.MAPPING {
+    match all[spot.taken] {
+      Key(name) -> return add_key(t, spot.id, name, nested(all, spot.taken + 1, v, path)?, o)
+      Index(_) -> {}
+    }
+  }
+  if kind == yaml_parse.SCALAR and yaml_values.meaning(t, spot.id, false) == yaml_values.NULL {
+    return replace(t, spot, nested(all, spot.taken, v, path)?, o)
+  }
+  let what = kind == yaml_parse.SEQUENCE ? "a list of {count(t, spot.id)}: use `push` to add to it" : kind == yaml_parse.MAPPING ? "a mapping: name a key" : "`{t.text(spot.id)}`: set that first"
+  NotFound("there is no `{path}`: what is on line {yaml_parse.line_of(t.s, t.start(spot.id))} is {what}")
+}
+
+// `v` inside the mappings that the steps from `from` name.
+private fn nested(all: List[Step], from: Int, v: jsonvalue.Value, path: String) -> jsonvalue.Value! {
+  var out = v
+  var i = all.len() - 1
+  while i >= from {
+    match all[i] {
+      Key(name) -> out = jsonvalue.empty_object().with(name, out)
+      Index(_) -> return NotFound("there is no `{path}`: `set` makes the mappings that are missing, not the lists. Set the list first, or use `push`")
+    }
+    i -= 1
+  }
+  out
+}
+
+// Whether a tag still says the truth about a new value.
+private fn keeps_tag(tag: String, v: jsonvalue.Value) -> Bool {
+  if tag.starts_with(yaml_values.CORE) {
+    return tag == yaml_values.CORE + "str" and v.is_string()
+  }
+  v.is_string() or v.is_array() or v.is_object()
+}
+
+// The text without the tag of node `id`; its anchor stays.
+private fn without_tag(t: Tree, id: Int) -> String {
+  let from = t.whole_start(id)
+  let end = props_end(t.s, from)
+  let between = t.s.slice(end, t.start(id))
+  // An anchor and a tag on rows of their own go with the old value.
+  let to = between.contains("!") or between.contains("&") ? t.end(id) : end
+  if t.anchor(id) != "" {
+    return cut(t.s, from, to, "&{t.anchor(id)}")
+  }
+  cut(t.s, from, to, t.start(id) == t.end(id) ? "null" : "")
+}
+
+// The end of the anchor and tag that start at `from`.
+private fn props_end(s: String, from: Int) -> Int {
+  var i = from
+  var end = from
+  while i < s.len() and (s.byte(i) == 38 or s.byte(i) == 33) {
+    // `!<...>` may hold a `,`; elsewhere it ends the name.
+    let whole = i + 1 < s.len() and s.byte(i + 1) == 60
+    while i < s.len() and not yaml_parse.is_space(s.byte(i)) and (whole or not yaml_parse.is_flow(s.byte(i))) {
+      i += 1
+    }
+    end = i
+    i = yaml_parse.past_blanks(s, s.len(), i)
+  }
+  end
+}
+
+private fn replace(t: Tree, spot: Spot, v: jsonvalue.Value, base: Style) -> String! {
+  let id = spot.id
+  let s = t.s
+  // Quotes stay as they were.
+  var o = base
+  let style = t.style(id)
+  if t.kind(id) == yaml_parse.SCALAR and (style == yaml_parse.SINGLE or style == yaml_parse.DOUBLE) and v.is_string() {
+    o.quote_all = true
+    o.quote = style == yaml_parse.SINGLE ? "single" : "double"
+    o.blocks = false
+  }
+
+  let from = t.start(id)
+  let to = t.end(id)
+  if spot.parent != 0 and t.kind(spot.parent) == yaml_parse.MAPPING and not has_colon(t, id) {
+    // A key alone, `{a, b}` or `? a`, gets its `:` first.
+    let at = is_flow(t, spot.parent) ? from : row_end(s, from)
+    let key = key_of(t, spot.parent, id)
+    let named = t.kind(key) == yaml_parse.SCALAR and t.end(key) > t.start(key)
+    let colon = is_flow(t, spot.parent) ? (named ? ":" : " :") : "\n" + " ".repeat(column(t, spot.parent)) + ":"
+    let again = yaml_parse.read(cut(s, at, at, colon), yaml_parse.Limits(0, 1_000_000))
+    return replace(again, spot, v, base)
+  }
+  if is_flow(t, spot.parent) {
+    // `a:[1]` is a key and a list, but `a:1` is one text.
+    let stuck = s.byte(from - 1) == 58 and s.byte(from - 2) != 34 and s.byte(from - 2) != 39
+    let tagged = t.whole_start(id) != from and not starts_row(s, from)
+    let glue = (stuck or from == to or tagged) and s.byte(from - 1) != 32 ? " " : ""
+    return cut(s, from, to, glue + yaml_write.flow(v, o))
+  }
+  if spot.parent == 0 {
+    let written = yaml_write.document(v, o)
+    let text = written.slice(0, written.len() - 1)
+    // `--- 5` has its value on the row of the `---`, where no key can be.
+    let glue = starts_row(s, from) ? "" : text.contains("\n") or not is_scalar(v) ? "\n" : s.byte(from - 1) == 32 ? "" : " "
+    return cut(s, from, to, glue + text)
+  }
+
+  // The new value: what goes on the row of the `-` or the key, and the rows
+  // below it.
+  let col = column(t, spot.parent)
+  let is_item = t.kind(spot.parent) == yaml_parse.SEQUENCE
+  var w = yaml_write.Writer(o)
+  w.after(v, col, is_item)
+  var text = w.text()
+  if is_item and not is_scalar(v) and text.starts_with(" - ") or is_item and v.is_object() {
+    // After an anchor, or below its `-`, a list or a mapping has its own rows.
+    if t.whole_start(id) != from or starts_row(s, from) {
+      text = "\n" + indented(yaml_write.document(v, o), col + 2)
+    }
+  }
+  let first = row_end(text, 0)
+  let head = text.slice(0, first)
+  let body = text.slice(first + 1, text.len())
+
+  // The old one, the same way: `|` and what's on the rows below a key leave
+  // a comment on the key's row where it is.
+  var start = from
+  var end = to
+  var rows = -1
+  if t.kind(id) == yaml_parse.SCALAR and (style == yaml_parse.LITERAL or style == yaml_parse.FOLDED) {
+    end = header_end(s, from)
+    rows = next_row(s, to)
+  } else if is_below(t, id) {
+    start = value_start(t, id)
+    end = start
+    rows = next_row(s, to)
+  }
+
+  let row = row_end(s, end)
+  let left = s.slice(end, row)
+  let after = rows < 0 ? next_row(s, end) : rows
+  var before = s.slice(0, start)
+  var first_row = "{head}{left}\n"
+  if starts_row(s, start) {
+    // The old value has a row of its own, below its key.
+    first_row = head != "" ? "{head.slice(1, head.len())}{left}\n" : left.trim() != "" ? "{left.trim()}\n" : ""
+    before = first_row == "" ? without_blanks(before) : before
+  } else {
+    before = without_blanks(before)
+  }
+  let changed = "{before}{first_row}{body}{s.slice(after, s.len())}"
+  // A last line without a line break stays without one.
+  s.ends_with("\n") ? changed : changed.slice(0, changed.len() - (after == s.len() ? 1 : 0))
+}
+
+// Whether a mapping's value has a `:` before it.
+private fn has_colon(t: Tree, id: Int) -> Bool {
+  t.entry(id) >= 0
+}
+
+private fn is_scalar(v: jsonvalue.Value) -> Bool {
+  not v.is_array() and not v.is_object()
+}
+
+// The end of `|-`, before a comment.
+private fn header_end(s: String, from: Int) -> Int {
+  var i = from
+  while i < s.len() and not yaml_parse.is_space(s.byte(i)) {
+    i += 1
+  }
+  i
+}
+
+// Whether a list or a mapping starts on a row below its key or `-`.
+private fn is_below(t: Tree, id: Int) -> Bool {
+  let kind = t.kind(id)
+  (kind == yaml_parse.SEQUENCE or kind == yaml_parse.MAPPING) and t.style(id) == yaml_parse.BLOCK and row_end(t.s, t.entry(id)) < t.start(id)
+}
+
+// Where a value may start on the row of its `-` or `:`, after its anchor.
+private fn value_start(t: Tree, id: Int) -> Int {
+  let at = t.whole_start(id)
+  at < row_end(t.s, t.entry(id)) ? props_end(t.s, at) : t.entry(id) + 1
+}
+
+private fn without_blanks(s: String) -> String {
+  var n = s.len()
+  while n > 0 and (s.byte(n - 1) == 32 or s.byte(n - 1) == 9) {
+    n -= 1
+  }
+  s.slice(0, n)
+}
+
+/*
+  The text with YAML written by the caller at `path`: for an anchor, an
+  alias, a tag or a layout that a value can't say. A plain text takes the
+  place first, then the YAML takes the plain text's.
+*/
+fn set_yaml(t: Tree, root: Int, path: String, yaml: String, base: Style) -> String! {
+  let marked = yaml_parse.read(set(t, root, path, jsonvalue.string("placeholder"), base), yaml_parse.Limits(0, 1_000_000))
+  let spot = walk(marked, root == 0 ? marked.roots[0] : root_like(t, root, marked), steps(path), path)
+  let from = marked.whole_start(spot.id)
+  let to = marked.end(spot.id)
+  let rows = yaml.trim().split("\n")
+  if rows.len() == 1 {
+    return cut(marked.s, from, to, rows[0])
+  }
+  if is_flow(marked, spot.parent) {
+    return Invalid("`{path}` is inside brackets: only YAML on one line fits there")
+  }
+
+  // `|` stays on the key's row; a list or a mapping goes below it.
+  let col = column(marked, spot.parent)
+  let is_block = rows[0].starts_with("|") or rows[0].starts_with(">")
+  let is_item = spot.parent != 0 and marked.kind(spot.parent) == yaml_parse.SEQUENCE
+  let more = col < 0 ? 0 : is_block ? col : is_item ? col + 2 : col + style_of(t, base).indent
+  let below = indented(rows.slice(is_block or is_item or col < 0 ? 1 : 0, rows.len()).join("\n") + "\n", more)
+  let head = is_block or is_item or col < 0 ? rows[0] : ""
+  let before = marked.s.slice(0, from)
+  let after = marked.s.slice(to, marked.s.len())
+  "{head == "" ? without_blanks(before) : before + head}\n{below.slice(0, below.len() - 1)}{after}"
+}
+
+// The document of `other` that is where `root` is in `t`.
+private fn root_like(t: Tree, root: Int, other: Tree) -> Int {
+  other.roots[t.roots.find(root) ?? 0]
+}
+
+// ---------------------------------------------------------------- a new key
+
+private fn add_key(t: Tree, map: Int, name: String, v: jsonvalue.Value, o: Style) -> String! {
+  if is_flow(t, map) {
+    var k = o
+    let first = t.child(map)
+    if first != 0 and t.style(first) == yaml_parse.DOUBLE and t.kind(first) == yaml_parse.SCALAR {
+      k.quote_all = true
+      k.quote = "double"
+    }
+    let pair = "{yaml_write.key_text(name, k, true)}: {yaml_write.flow(v, k)}"
+    if t.style(map) == yaml_parse.PAIR {
+      // `[a: 1]` takes a second key as `[{a: 1, b: 2}]`.
+      return cut(cut(t.s, t.end(map), t.end(map), ", {pair}\}"), t.start(map), t.start(map), "\{")
+    }
+    return add_flow(t, map, pair)
+  }
+  let col = column(t, map)
+  let one = jsonvalue.empty_object().with(name, v)
+  add_rows(t, map, indented(yaml_write.document(one, o), col))
+}
+
+// Rows moved `col` columns to the right; empty ones stay empty.
+private fn indented(text: String, col: Int) -> String {
+  if col == 0 {
+    return text
+  }
+  let before = " ".repeat(col)
+  var parts: List[String] = []
+  for line in text.slice(0, text.len() - 1).split("\n") {
+    parts.push(line == "" ? "\n" : "{before}{line}\n")
+  }
+  parts.join("")
+}
+
+// Rows after the last one of a block list or mapping.
+private fn add_rows(t: Tree, id: Int, rows: String) -> String {
+  let at = next_row(t.s, t.end(id))
+  let glue = at > 0 and t.s.byte(at - 1) != 10 ? "\n" : ""
+  cut(t.s, at, at, glue + rows)
+}
+
+// One more item in brackets, laid out as the last one is.
+private fn add_flow(t: Tree, id: Int, text: String) -> String {
+  let s = t.s
+  var last = t.child(id)
+  if last == 0 {
+    return cut(s, t.start(id) + 1, t.start(id) + 1, text)
+  }
+  var entry = t.entry(last)
+  while t.next(last) != 0 {
+    last = t.next(last)
+    if t.kind(id) == yaml_parse.SEQUENCE or t.next(last) != 0 {
+      entry = t.entry(last)
+    }
+  }
+  let glue = starts_row(s, entry) ? "\n" + " ".repeat(entry - row_start(s, entry)) : " "
+  cut(s, t.end(last), t.end(last), "," + glue + text)
+}
+
+// ================================================================ push and insert
+
+// The text with `v` added to the list at `path`, before item `at`, or at
+// the end when `at` is none.
+fn insert(t: Tree, root: Int, path: String, at: Int?, v: jsonvalue.Value, base: Style) -> String! {
+  let text = insert_now(t, root, path, at, v, base)
+  var all = steps(path)
+  all.push(Index(at ?? -1))
+  if reads_back(t, root, text, all, v, base) {
+    return text
+  }
+  insert_now(t, root, path, at, v, in_quotes(base))
+}
+
+private fn insert_now(t: Tree, root: Int, path: String, at: Int?, v: jsonvalue.Value, base: Style) -> String! {
+  let o = style_of(t, base)
+  let all = steps(path)
+  let spot = root == 0 ? Spot(0, 0, 0) : walk(t, root, all, path)
+  let missing = root == 0 or spot.taken < all.len()
+  if missing or t.kind(spot.id) == yaml_parse.SCALAR and yaml_values.meaning(t, spot.id, false) == yaml_values.NULL {
+    return set_now(t, root, path, jsonvalue.array([v]), base)
+  }
+  let list = spot.id
+  if t.kind(list) != yaml_parse.SEQUENCE {
+    return Invalid("`{path}` isn't a list (line {yaml_parse.line_of(t.s, t.start(list))}): only a list can take one more item")
+  }
+
+  let before = item_at(t, list, at, path)
+  if is_flow(t, list) {
+    let text = yaml_write.flow(v, o)
+    if before == 0 {
+      return add_flow(t, list, text)
+    }
+    return cut(t.s, t.entry(before), t.entry(before), text + ", ")
+  }
+
+  let col = column(t, list)
+  let rows = indented(yaml_write.document(jsonvalue.array([v]), o), col)
+  if before == 0 {
+    return add_rows(t, list, rows)
+  }
+  let entry = t.entry(before)
+  if starts_row(t.s, entry) {
+    let row = comments_start(t.s, entry)
+    return cut(t.s, row, row, rows)
+  }
+  // The first item of a list that starts on another's row: `- - a`.
+  cut(t.s, entry, entry, rows.slice(col, rows.len()) + " ".repeat(col))
+}
+
+// The item to insert before, 0 for the end.
+private fn item_at(t: Tree, list: Int, at: Int?, path: String) -> Int! {
+  let n = count(t, list)
+  let i = at ?? n
+  if i < 0 or i > n {
+    return NotFound("`{path}` has {yaml_parse.plural(n, "item")}: a new one goes at 0 to {n}, not at {i}")
+  }
+  item(t, list, i)
+}
+
+// ================================================================ remove and rename
+
+/*
+  Where the rows of an item or a key end, for one that goes: the comments
+  after it that are indented more than it are its own. The empty rows stay,
+  except after a `|+` text, which would take them.
+*/
+private fn rows_end(t: Tree, list: Int, first: Int, id: Int) -> Int {
+  let s = t.s
+  let col = column(t, list)
+  let open = t.child(list) != first and takes_rows(t, node_before(t, list, first))
+  var end = next_row(s, t.end(id))
+  var row = end
+  while row < s.len() {
+    let text = yaml_parse.past_blanks(s, s.len(), row)
+    let empty = text >= s.len() or s.byte(text) == 10
+    if not empty and (s.byte(text) != 35 or text - row <= col) {
+      return end
+    }
+    row = next_row(s, row)
+    end = not empty or open ? row : end
+  }
+  end
+}
+
+// Whether a value ends with a `|+` or a `>+` text.
+private fn takes_rows(t: Tree, id: Int) -> Bool {
+  var c = id
+  while c != 0 {
+    let from = t.start(c)
+    if t.kind(c) == yaml_parse.SCALAR {
+      return t.style(c) >= yaml_parse.LITERAL and t.s.slice(from, row_end(t.s, from)).split(" ")[0].contains("+")
+    }
+    c = t.child(c)
+    while c != 0 and t.next(c) != 0 {
+      c = t.next(c)
+    }
+  }
+  false
+}
+
+fn remove(t: Tree, root: Int, path: String, base: Style) -> String! {
+  let spot = walk_all(t, root, path)
+  let list = spot.parent
+  if list == 0 {
+    return Invalid("the whole document can't be removed: set it to something else")
+  }
+
+  let is_map = t.kind(list) == yaml_parse.MAPPING
+  let id = spot.id
+  let first = is_map ? key_of(t, list, id) : id
+  let entry = t.entry(first)
+  let next = t.next(id)
+  let s = t.s
+
+  // The last one of a list or a mapping leaves it empty, not null.
+  if t.child(list) == first and next == 0 {
+    if is_flow(t, list) {
+      let pair = t.style(list) == yaml_parse.PAIR
+      return cut(s, entry, pair ? t.end(id) : t.end(list) - 1, pair ? "\{\}" : "")
+    }
+    let above = parent_of(t, root, list)
+    let nothing = is_map ? jsonvalue.empty_object() : jsonvalue.array([])
+    return replace(t, Spot(list, above, 0), nothing, style_of(t, base))
+  }
+
+  if is_flow(t, list) {
+    if next != 0 {
+      // `...` at the start of a row would end the document.
+      let marks = entry == row_start(s, entry) and yaml_parse.marks_document(s, s.len(), t.entry(next))
+      return cut(s, entry, t.entry(next), marks ? " " : "")
+    }
+    return cut(s, t.end(node_before(t, list, first)), t.end(id), "")
+  }
+  if starts_row(s, entry) {
+    return cut(s, comments_start(s, entry), rows_end(t, list, first, id), "")
+  }
+  // The first key after a `- `: the next one takes its place.
+  cut(s, entry, t.entry(next), "")
+}
+
+// The key whose value is `id`.
+private fn key_of(t: Tree, map: Int, id: Int) -> Int {
+  var k = t.child(map)
+  while t.next(k) != id {
+    k = t.next(t.next(k))
+  }
+  k
+}
+
+// What comes before `id` in the same list or mapping.
+private fn node_before(t: Tree, list: Int, id: Int) -> Int {
+  var c = t.child(list)
+  while t.next(c) != id {
+    c = t.next(c)
+  }
+  c
+}
+
+// The list or mapping that `id` is in, 0 for a document's own value.
+private fn parent_of(t: Tree, from: Int, id: Int) -> Int {
+  if from == id or t.kind(from) == yaml_parse.ALIAS {
+    return 0
+  }
+  var c = t.child(from)
+  while c != 0 {
+    if c == id {
+      return from
+    }
+    let got = parent_of(t, c, id)
+    if got != 0 {
+      return got
+    }
+    c = t.next(c)
+  }
+  0
+}
+
+fn rename(t: Tree, root: Int, path: String, name: String, base: Style) -> String! {
+  let spot = walk_all(t, root, path)
+  let map = spot.parent
+  if map == 0 or t.kind(map) != yaml_parse.MAPPING {
+    return Invalid("`{path}` isn't a key of a mapping: only a key can be renamed")
+  }
+  if own(t, map, name) != 0 {
+    return Conflict("`{path}` can't be renamed: its mapping already has a key `{name}`")
+  }
+  let key = key_of(t, map, spot.id)
+  var o = base
+  if t.style(key) == yaml_parse.DOUBLE or t.style(key) == yaml_parse.SINGLE {
+    o.quote_all = true
+    o.quote = t.style(key) == yaml_parse.SINGLE ? "single" : "double"
+  }
+  cut(t.s, t.start(key), t.end(key), yaml_write.key_text(name, o, is_flow(t, map)))
+}
+
+// ================================================================ comments
+
+// The start of the comments right above the row of `at`, indented as it is.
+private fn comments_start(s: String, at: Int) -> Int {
+  var row = row_start(s, at)
+  let col = yaml_parse.spaces_from(s, s.len(), row)
+  while row > 0 {
+    let above = row_start(s, row - 1)
+    if yaml_parse.spaces_from(s, s.len(), above) != col or s.byte(above + col) != 35 {
+      return row
+    }
+    row = above
+  }
+  row
+}
+
+// The row that a value's comments go with: its key's, or its `-`'s. -1
+// when that row starts with something else, inside brackets.
+private fn own_row(t: Tree, id: Int, parent: Int) -> Int {
+  if parent == 0 {
+    return row_start(t.s, t.whole_start(id))
+  }
+  let entry = t.kind(parent) == yaml_parse.MAPPING ? t.entry(key_of(t, parent, id)) : t.entry(id)
+  is_flow(t, parent) and not starts_row(t.s, entry) ? -1 : row_start(t.s, entry)
+}
+
+// The comment above a node, without its `#`; "" for none.
+fn above(t: Tree, id: Int, parent: Int) -> String {
+  let row = own_row(t, id, parent)
+  let from = row < 0 ? row : comments_start(t.s, row)
+  if from == row {
+    return ""
+  }
+  var lines: List[String] = []
+  for line in t.s.slice(from, row - 1).split("\n") {
+    lines.push(bare_comment(line))
+  }
+  lines.join("\n")
+}
+
+private fn bare_comment(line: String) -> String {
+  let text = line.trim()
+  let from = text.starts_with("# ") ? 2 : 1
+  text.slice(from, text.len())
+}
+
+// Where a comment beside a value may start; -1 when it has no such place.
+private fn beside_at(t: Tree, id: Int, parent: Int) -> Int {
+  let s = t.s
+  var at = t.end(id)
+  if t.kind(id) == yaml_parse.SCALAR and (t.style(id) == yaml_parse.LITERAL or t.style(id) == yaml_parse.FOLDED) {
+    at = header_end(s, t.start(id))
+  } else if (t.kind(id) == yaml_parse.MAPPING or t.kind(id) == yaml_parse.SEQUENCE) and t.style(id) == yaml_parse.BLOCK {
+    if parent == 0 or not is_below(t, id) {
+      return -1
+    }
+    at = value_start(t, id)
+  }
+  let after = yaml_parse.past_blanks(s, s.len(), at)
+  if is_flow(t, parent) and after < s.len() and s.byte(after) == 44 {
+    at = after + 1
+  }
+  let rest = s.slice(at, row_end(s, at)).trim()
+  rest == "" or rest.starts_with("#") ? at : -1
+}
+
+// The comment at the end of a value's row, without its `#`; "" for none.
+fn beside(t: Tree, id: Int, parent: Int) -> String {
+  let at = beside_at(t, id, parent)
+  if at < 0 {
+    return ""
+  }
+  let rest = t.s.slice(at, row_end(t.s, at)).trim()
+  rest == "" ? "" : bare_comment(rest)
+}
+
+fn set_beside(t: Tree, root: Int, path: String, comment: String) -> String! {
+  let spot = walk_all(t, root, path)
+  if comment.contains("\n") {
+    return Invalid("a comment beside a value has one line: use `set_comment_above` for more")
+  }
+  let at = beside_at(t, spot.id, spot.parent)
+  if at < 0 {
+    return Invalid("there is no room for a comment beside `{path}`: other values follow it on its line")
+  }
+  cut(t.s, at, row_end(t.s, at), comment == "" ? "" : " # {comment}")
+}
+
+fn set_above(t: Tree, root: Int, path: String, comment: String) -> String! {
+  let spot = walk_all(t, root, path)
+  let row = own_row(t, spot.id, spot.parent)
+  if row < 0 {
+    return Invalid("there is no room for a comment above `{path}`: other values come before it on its line")
+  }
+  let from = comments_start(t.s, row)
+  var rows = ""
+  if comment != "" {
+    let before = " ".repeat(yaml_parse.spaces_from(t.s, t.s.len(), row))
+    var lines: List[String] = []
+    for line in comment.split("\n") {
+      lines.push(line == "" ? "{before}#\n" : "{before}# {line}\n")
+    }
+    rows = lines.join("")
+  }
+  cut(t.s, from, row, rows)
+}

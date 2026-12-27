@@ -1,0 +1,313 @@
+/*
+  edit_test.bx: changes to a file, compared byte for byte.
+*/
+
+import yaml
+
+fn doc(text: String) -> yaml.Document! {
+  yaml.open(text)
+}
+
+fn refusal(got: yaml.Document!) -> String {
+  match got {
+    ok(d) -> "changed to:\n{d.text()}"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ set
+
+fn test_set_a_value_keeps_the_rest() -> ! {
+  let text = """
+    # Settings
+    server:
+        host: "old"   # keep me
+
+        port: 80 # and me
+    tags: [a,  'b']
+
+
+    last: x
+    """
+  let d = doc(text).set("server.host", "new").set("server.port", 8080).set("tags[1]", "c").set("last", true)
+  assert_eq(d.text(), """
+    # Settings
+    server:
+        host: "new"   # keep me
+
+        port: 8080 # and me
+    tags: [a,  'c']
+
+
+    last: true
+    """)
+  assert_eq(doc(text).text(), text)
+}
+
+fn test_set_adds_keys() -> ! {
+  assert_eq(doc("a: 1\n").set("b", 2).text(), "a: 1\nb: 2\n")
+  assert_eq(doc("a: 1").set("b", 2).text(), "a: 1\nb: 2\n")
+  assert_eq(doc("a:\n    b: 1\nc: 2\n").set("a.d", 3).text(), "a:\n    b: 1\n    d: 3\nc: 2\n")
+  assert_eq(doc("a: 1\n").set("x.y.z", "v").text(), "a: 1\nx:\n  y:\n    z: v\n")
+  assert_eq(doc("a:\n    b: 1\n").set("x.y", [1, 2]).text(), "a:\n    b: 1\nx:\n    y:\n        - 1\n        - 2\n")
+  assert_eq(doc("a:\n- 1\n").set("x", [1, 2]).text(), "a:\n- 1\nx:\n- 1\n- 2\n")
+  assert_eq(doc("a: 1 # c\n# end\n").set("b", 2).text(), "a: 1 # c\nb: 2\n# end\n")
+  assert_eq(doc("- a: 1\n- b: 1\n").set("[0].c", "x").text(), "- a: 1\n  c: x\n- b: 1\n")
+  assert_eq(doc("a: |+\n  t\n\nb: 1\n").set("a2", 1).at("a").text() ?? "", "t\n\n")
+  assert_eq(doc("a:\n  k: |+\n    t\n\n\nb: 1\n").set("a.l", 1).text(), "a:\n  k: |+\n    t\n\n\n  l: 1\nb: 1\n")
+}
+
+fn test_set_in_an_empty_file() -> ! {
+  assert_eq(doc("").set("a", 1).text(), "a: 1\n")
+  assert_eq(doc("# notes").set("a.b", 1).text(), "# notes\na:\n  b: 1\n")
+  assert_eq(doc("---\n").set("a", 1).text(), "---\na: 1\n")
+  assert_eq(doc("--- 5\n").set("", {"a": 1}).text(), "--- \na: 1\n")
+  assert_eq(doc("--- 5\n").set("", 6).text(), "--- 6\n")
+  assert_eq(doc("---").set("", 6).text(), "--- 6")
+  assert_eq(doc("a: 1\n").set("", [1]).text(), "- 1\n")
+  assert_eq(doc("").push("", 1).text(), "- 1\n")
+}
+
+fn test_set_in_brackets() -> ! {
+  assert_eq(doc("a: \{b: 1\}\n").set("a.c", "x, y").text(), "a: \{b: 1, c: \"x, y\"\}\n")
+  assert_eq(doc("a: \{\}\n").set("a.c", 1).text(), "a: \{c: 1\}\n")
+  assert_eq(doc("\{\"a\": 1\}").set("b", {"c": "d"}).text(), "\{\"a\": 1, \"b\": \{\"c\": \"d\"\}\}")
+  assert_eq(doc("\{\n  \"a\": 1\n\}\n").set("b", 2).text(), "\{\n  \"a\": 1,\n  \"b\": 2\n\}\n")
+  assert_eq(doc("[a, b: ]").set("[1].b", ["y", "x"]).text(), "[a, b: [y, x] ]")
+  assert_eq(doc("\{a, b\}").set("a", 1).text(), "\{a: 1, b\}")
+  assert_eq(doc("? a # c\n? b\n").set("a", 1).text(), "? a # c\n: 1\n? b\n")
+}
+
+fn test_what_a_block_would_take_goes_in_quotes() -> ! {
+  // As a `|` block, the text would take the comment that follows it.
+  assert_eq(doc("a:\n  # c\n").set("a", "one\ntwo\n").text(), "a: \"one\\ntwo\\n\"\n  # c\n")
+  assert_eq(doc("a:\n  - 1\n\n\nb: 1\n").push("a", "one\n\n").text(), "a:\n  - 1\n  - \"one\\n\\n\"\n\n\nb: 1\n")
+}
+
+fn test_a_pair_takes_a_second_key() -> ! {
+  assert_eq(doc("[a: 1]").set("[0].b", 2).text(), "[\{a: 1, b: 2\}]")
+  assert_eq(doc("[a: 1]").remove("[0].a").text(), "[\{\}]")
+}
+
+fn test_a_key_without_a_space() -> ! {
+  assert_eq(doc("\{a:[1], \"b\":[1]\}").set("a", 2).set("b", 2).text(), "\{a: 2, \"b\":2\}")
+  assert_eq(doc("[!a[1]]").set("[0]", "x").text(), "[!a x]")
+  assert_eq(doc("[&a[1]]").set("[0]", 5).text(), "[&a 5]")
+}
+
+fn test_set_changes_the_shape() -> ! {
+  // A value becomes a mapping or a list, and back.
+  assert_eq(doc("a: 1 # why\nb: 2\n").set("a", {"x": 1, "y": 2}).text(), "a: # why\n  x: 1\n  y: 2\nb: 2\n")
+  assert_eq(doc("a: # why\n  # inside\n  x: 1\n  y: 2 # y\nb: 2\n").set("a", 5).text(), "a: 5 # why\nb: 2\n")
+  assert_eq(doc("a:\n  x: 1\nb: 2\n").set("a", ["p"]).text(), "a:\n  - p\nb: 2\n")
+  assert_eq(doc("- 1\n- a: 1\n  b: 2\n- 3\n").set("[1]", "x").text(), "- 1\n- x\n- 3\n")
+  assert_eq(doc("- 1\n- 2 # c\n").set("[1]", {"a": 1, "b": 2}).text(), "- 1\n- a: 1 # c\n  b: 2\n")
+  assert_eq(doc("a:\nb: 1\n").set("a.c", 1).text(), "a:\n  c: 1\nb: 1\n")
+  assert_eq(doc("a: ~\n").set("a.c", 1).text(), "a:\n  c: 1\n")
+  assert_eq(doc("a: [1,\n  2]\nb: 1\n").set("a", {"c": 1}).text(), "a:\n  c: 1\nb: 1\n")
+  assert_eq(doc("a: b\n  c\nd: 1").set("a", "x").text(), "a: x\nd: 1")
+}
+
+fn test_set_texts() -> ! {
+  assert_eq(doc("a: | # script\n  one\n  two\nb: 1\n").set("a", "three\nfour\n").text(), "a: | # script\n  three\n  four\nb: 1\n")
+  assert_eq(doc("a: >-\n  one\nb: 1\n").set("a", 2).text(), "a: 2\nb: 1\n")
+  assert_eq(doc("a: x # c\n").set("a", "one\ntwo").text(), "a: |- # c\n  one\n  two\n")
+  assert_eq(doc("a: 'x'\n").set("a", "it's").text(), "a: 'it''s'\n")
+  assert_eq(doc("a: \"x\"\n").set("a", "one\ntwo").text(), "a: \"one\\ntwo\"\n")
+  assert_eq(doc("a: x\n").set("a", "no").text(), "a: \"no\"\n")
+}
+
+fn test_anchors_and_tags() -> ! {
+  assert_eq(doc("a: &x 1\nb: *x\n").set("a", 2).text(), "a: &x 2\nb: *x\n")
+  assert_eq(doc("a: &x 1\nb: *x\n").set("b", 2).text(), "a: &x 1\nb: 2\n")
+  assert_eq(doc("a: &x\n  k: 1\nb: *x\n").set("a", 2).text(), "a: &x 2\nb: *x\n")
+  assert_eq(doc("a: &x\n  k: 1\nb: *x\n").set("a.k", 2).value().encode(), '{"a":{"k":2},"b":{"k":2}}')
+  assert_eq(doc("a: !!str 1\n").set("a", 2).text(), "a: 2\n")
+  assert_eq(doc("a: !!str 1\n").set("a", "2").text(), "a: !!str \"2\"\n")
+  assert_eq(doc("a: &x !!int 1\n").set("a", "b").text(), "a: &x b\n")
+  assert_eq(doc("a: !Ref x\n").set("a", "y").text(), "a: !Ref y\n")
+  assert_eq(doc("a: !Ref x\n").set("a", 5).text(), "a: 5\n")
+
+  let merged = "base: &b\n  db: \{host: h\}\nprod:\n  <<: *b\n"
+  assert_eq(doc(merged).set("prod.port", 1).text(), merged + "  port: 1\n")
+  assert_eq(refusal(doc(merged).set("prod.db.host", 1)), "part of `prod.db.host` comes from a `<<`: change it where it's written, or set all of it here")
+  assert_eq(refusal(doc("a: &x\n  k: 1\nb: *x\n").set("b.k", 2)), "`b.k` goes through the alias `*x` (line 3): change it where `&x` is, or set the alias itself")
+}
+
+fn test_set_yaml() -> ! {
+  assert_eq(doc("base: &b \{x: 1\}\nprod: 1 # p\n").set_yaml("prod", "*b").text(), "base: &b \{x: 1\}\nprod: *b # p\n")
+  assert_eq(doc("a: &b \{x: 1\}\n").set_yaml("c.<<", "*b").value().encode(), '{"a":{"x":1},"c":{"<<":{"x":1}}}')
+  assert_eq(doc("a: 1\n").set_yaml("b", "!Ref x").text(), "a: 1\nb: !Ref x\n")
+  assert_eq(doc("a: 1\n").set_yaml("a", "x: 1 # one\ny: 2").text(), "a:\n  x: 1 # one\n  y: 2\n")
+  assert_eq(doc("a: 1\n").set_yaml("a", ">\n  x\n  y").text(), "a: >\n  x\n  y\n")
+  assert_eq(doc("- 1\n").set_yaml("[0]", "x: 1\ny: 2").text(), "- x: 1\n  y: 2\n")
+  assert_eq(doc("").set_yaml("", "x: 1\ny: 2").text(), "x: 1\ny: 2\n")
+  assert_eq(refusal(doc("[1]").set_yaml("[0]", "x: 1\ny: 2")), "`[0]` is inside brackets: only YAML on one line fits there")
+  assert_eq(refusal(doc("a: 1\n").set_yaml("a", "[1")), "line 1, column 4: this `[` is never closed: add its `]`")
+}
+
+fn test_set_refuses() -> ! {
+  assert_eq(refusal(doc("a: x\n").set("a.b", 1)), "there is no `a.b`: what is on line 1 is `x`: set that first")
+  assert_eq(refusal(doc("a: [1, 2]\n").set("a[5]", 1)), "there is no `a[5]`: what is on line 1 is a list of 2: use `push` to add to it")
+  assert_eq(refusal(doc("a: \{b: 1\}\n").set("a[0]", 1)), "there is no `a[0]`: what is on line 1 is a mapping: name a key")
+  assert_eq(refusal(doc("a: 1\n").set("b[0]", 1)), "there is no `b[0]`: `set` makes the mappings that are missing, not the lists. Set the list first, or use `push`")
+  for bad in [".", "a..b", "a[", "a[x]", "a[0]b", ".a", "a."] {
+    assert(refusal(doc("a: 1\n").set(bad, 1)).contains("isn't a path"), bad)
+  }
+}
+
+fn test_merge() -> ! {
+  let text = "db:\n  # where\n  host: a  # here\n  port: 1\nx: 1\n"
+  assert_eq(doc(text).merge("db", {"host": "b", "pool.size": "5"}).text(), "db:\n  # where\n  host: b  # here\n  port: 1\n  pool.size: \"5\"\nx: 1\n")
+  assert_eq(doc(text).merge("", {"db": {"port": 2, "retry": 3}, "new": {"a\"]": 1}}).text(), "db:\n  # where\n  host: a  # here\n  port: 2\n  retry: 3\nx: 1\nnew:\n  a\"]: 1\n")
+  assert_eq(doc(text).merge("x", {"a": 1}).value().encode(), '{"db":{"host":"a","port":1},"x":{"a":1}}')
+  assert_eq(doc("").merge("", {"a": 1}).text(), "a: 1\n")
+}
+
+// ================================================================ push and insert
+
+fn test_push() -> ! {
+  assert_eq(doc("a:\n  - 1 # one\n  # end\nb: 2\n").push("a", 2).text(), "a:\n  - 1 # one\n  - 2\n  # end\nb: 2\n")
+  assert_eq(doc("a:\n- 1\nb: 2\n").push("a", {"x": [1], "y": [2]}).text(), "a:\n- 1\n- x:\n  - 1\n  y:\n  - 2\nb: 2\n")
+  assert_eq(doc("a: [1]\n").push("a", "x").text(), "a: [1, x]\n")
+  assert_eq(doc("a: []\n").push("a", "x").text(), "a: [x]\n")
+  assert_eq(doc("a:\n").push("a", "x").text(), "a:\n  - x\n")
+  assert_eq(doc("b: 1\n").push("a", "x").text(), "b: 1\na:\n  - x\n")
+  assert_eq(doc("a: [\n  1,\n  2,\n]\n").push("a", 3).text(), "a: [\n  1,\n  2,\n  3,\n]\n")
+  assert_eq(refusal(doc("a: 1\n").push("a", 1)), "`a` isn't a list (line 1): only a list can take one more item")
+}
+
+fn test_insert() -> ! {
+  let list = "a:\n  # one\n  - 1\n  - 2\n"
+  assert_eq(doc(list).insert("a", 0, 0).text(), "a:\n  - 0\n  # one\n  - 1\n  - 2\n")
+  assert_eq(doc(list).insert("a", 1, {"b": 1, "c": 2}).text(), "a:\n  # one\n  - 1\n  - b: 1\n    c: 2\n  - 2\n")
+  assert_eq(doc(list).insert("a", 2, 3).text(), list + "  - 3\n")
+  assert_eq(doc("[1, 2]").insert("", 1, "x").text(), "[1, x, 2]")
+  assert_eq(doc("- - 1\n  - 2\n").insert("[0]", 0, 0).text(), "- - 0\n  - 1\n  - 2\n")
+  assert_eq(refusal(doc(list).insert("a", 3, 1)), "`a` has 2 items: a new one goes at 0 to 2, not at 3")
+}
+
+// ================================================================ remove and rename
+
+fn test_remove() -> ! {
+  let text = """
+    # File
+
+    # The first.
+    a: 1
+    # About b,
+    # at length.
+    b:
+      - x
+      # y
+      - y   # beside
+    c: |
+      text
+
+    d: 4
+    """
+  assert_eq(doc(text).remove("b").text(), text.replace("# About b,\n# at length.\nb:\n  - x\n  # y\n  - y   # beside\n", ""))
+  assert_eq(doc(text).remove("b[1]").text(), text.replace("  # y\n  - y   # beside\n", ""))
+  assert_eq(doc(text).remove("b[0]").remove("b[0]").text(), text.replace("b:\n  - x\n  # y\n  - y   # beside\n", "b: []\n"))
+  assert_eq(doc(text).remove("a").text(), text.replace("# The first.\na: 1\n", ""))
+  assert_eq(doc(text + "\n").remove("d").text(), text.replace("d: 4", ""))
+
+  assert_eq(doc("- a: 1\n  b: 2\n").remove("[0].a").text(), "- b: 2\n")
+  assert_eq(doc("- a: 1\n").remove("[0].a").text(), "- \{\}\n")
+  assert_eq(doc("a: 1\n").remove("a").text(), "\{\}\n")
+  assert_eq(doc("[1, 2, 3]").remove("[1]").text(), "[1, 3]")
+  assert_eq(doc("[1, 2, 3]").remove("[-1]").text(), "[1, 2]")
+  assert_eq(doc("\{a: 1, b: 2\}").remove("a").text(), "\{b: 2\}")
+  assert_eq(doc("\{a: 1, b: 2\}").remove("b").text(), "\{a: 1\}")
+  assert_eq(doc("\{a: 1\}").remove("a").text(), "\{\}")
+  assert_eq(doc("x: \{p: \{a: \{q: 1\}\}, z: 1\}").remove("x.p.a.q").text(), "x: \{p: \{a: \{\}\}, z: 1\}")
+  assert_eq(doc("x: &a 1\nz: *a\ny:\n  - k: 1\n").remove("y[0].k").text(), "x: &a 1\nz: *a\ny:\n  - \{\}\n")
+  assert_eq(refusal(doc("a: 1\n").remove("b")), "there is no `b` in this document")
+  assert_eq(refusal(doc("").remove("")), "there is no `` in this document")
+  assert_eq(refusal(doc("a: 1\n").remove("")), "the whole document can't be removed: set it to something else")
+}
+
+fn test_remove_takes_its_own_comments() -> ! {
+  assert_eq(doc("a: |\n  x\nb: 1\n\n  # of b\n# of c\nc: 1\n").remove("b").text(), "a: |\n  x\n# of c\nc: 1\n")
+  assert_eq(doc("a:\n  k: |+\n    x\n\n  b: 1\n\n\nc: 1\n").remove("a.b").value().encode(), '{"a":{"k":"x\\n\\n"},"c":1}'.replace("\\\\", "\\"))
+  assert_eq(doc("a: 1\nb: 2\n\n# end").remove("b").text(), "a: 1\n\n# end")
+  assert_eq(doc("- []\n- b\n\n").remove("[1]").text(), "- []\n\n")
+  assert_eq(doc("[\na, ...\n]").remove("[0]").text(), "[\n ...\n]")
+}
+
+fn test_rename() -> ! {
+  assert_eq(doc("a: 1 # c\nb: 2\n").rename("a", "x y").text(), "x y: 1 # c\nb: 2\n")
+  assert_eq(doc("\"a\": 1\n'b': \{\"c\": 1\}\n").rename("a", "x").rename("b", "y").rename("y.c", "z").text(), "\"x\": 1\n'y': \{\"z\": 1\}\n")
+  assert_eq(refusal(doc("a: 1\nb: 2\n").rename("a", "b")), "`a` can't be renamed: its mapping already has a key `b`")
+  assert_eq(refusal(doc("- 1\n").rename("[0]", "b")), "`[0]` isn't a key of a mapping: only a key can be renamed")
+}
+
+// ================================================================ comments
+
+fn test_comments_are_read() -> ! {
+  let d = doc("""
+    # Top
+    #
+    #  of the file
+    a: 1   # one
+    # The list
+    b: #here
+      # first
+      - x # X
+      - k: |   # text
+          t
+        l: [1, # n
+          2]  # end
+    c: "a # b"
+    """)
+  assert_eq(d.at("a").comment(), "one")
+  assert_eq(d.at("a").comment_above(), "Top\n\n of the file")
+  assert_eq(d.root().comment_above(), "Top\n\n of the file")
+  assert_eq(d.at("b").comment(), "here")
+  assert_eq(d.at("b").comment_above(), "The list")
+  assert_eq(d.at("b[0]").comment(), "X")
+  assert_eq(d.at("b[0]").comment_above(), "first")
+  assert_eq(d.at("b[1]").comment(), "")
+  assert_eq(d.at("b[1].k").comment(), "text")
+  assert_eq(d.at("b[1].l").comment(), "end")
+  assert_eq(d.at("b[1].l[0]").comment(), "n")
+  assert_eq(d.at("c").comment(), "")
+  assert_eq(d.at("c").comment_above(), "")
+  assert_eq(d.at("x").comment() + d.at("x").comment_above(), "")
+}
+
+fn test_comments_are_set() -> ! {
+  assert_eq(doc("a: 1\nb: 2 # old\n").set_comment("a", "new").set_comment("b", "").text(), "a: 1 # new\nb: 2\n")
+  assert_eq(doc("a:\n  - 1\n").set_comment("a", "list").set_comment("a[0]", "one").text(), "a: # list\n  - 1 # one\n")
+  assert_eq(doc("a: &x\n  k: 1\n").set_comment("a", "c").text(), "a: &x # c\n  k: 1\n")
+  assert_eq(doc("a: |\n  t\n").set_comment("a", "c").text(), "a: | # c\n  t\n")
+  assert_eq(doc("a:\n  - 1\n").set_comment_above("a[0]", "One.\n\nTwo.").text(), "a:\n  # One.\n  #\n  # Two.\n  - 1\n")
+  assert_eq(doc("# x\na: 1\n").set_comment_above("a", "y").text(), "# y\na: 1\n")
+  assert_eq(doc("# x\na: 1\n").set_comment_above("a", "").text(), "a: 1\n")
+  assert_eq(refusal(doc("a: [1, 2]\n").set_comment("a[0]", "c")), "there is no room for a comment beside `a[0]`: other values follow it on its line")
+  assert_eq(refusal(doc("a: 1\n").set_comment("a", "c\nd")), "a comment beside a value has one line: use `set_comment_above` for more")
+  assert_eq(refusal(doc("a: 1\n").set_comment("b", "c")), "there is no `b` in this document")
+}
+
+// ================================================================ several documents, line breaks
+
+fn test_several_documents() -> ! {
+  let d = doc("a: 1\n---\na: 2\n...\n---\n- 3\n")
+  assert_eq(d.count(), 3)
+  assert_eq(d.document(1).set("a", 5).document(2).push("", 4).text(), "a: 1\n---\na: 5\n...\n---\n- 3\n- 4\n")
+  assert_eq(refusal(d.document(3)), "there is no document 3: the text has 3 documents, from 0")
+}
+
+fn test_windows_line_breaks_stay() -> ! {
+  let d = doc("a: 1\r\nb: |\r\n  t\r\n")
+  assert_eq(d.text(), "a: 1\r\nb: |\r\n  t\r\n")
+  assert_eq(d.set("a", 2).text(), "a: 2\r\nb: |\r\n  t\r\n")
+  assert_eq(d.at("b").text() ?? "", "t\n")
+}
+
+fn test_new_parts_follow_the_style() -> ! {
+  let single = yaml.WriteOptions(quote: "single", short_lists: 40)
+  assert_eq(doc("a: 1\n").with_style(single).set("b", "no").set("c", [1, 2]).text(), "a: 1\nb: 'no'\nc: [1, 2]\n")
+  let kebab = yaml.WriteOptions(skip_empty: true, rename: {"max_size": "max-size"})
+  assert_eq(doc("a: []\n").with_style(kebab).set("b", {"max_size": "1", "x": ""}).push("a", {"x": "", "y": "z"}).text(), "a: [\{y: z\}]\nb:\n  max-size: \"1\"\n")
+}

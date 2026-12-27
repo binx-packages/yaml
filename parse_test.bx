@@ -1,0 +1,158 @@
+/*
+  parse_test.bx: what isn't YAML, and what the message says about it. The
+  right texts are in suite_test.bx, the official YAML test suite.
+*/
+
+import yaml
+import yaml_parse
+
+type Wrong {
+  yaml: String
+  message: String
+}
+
+// A control character: U+0007.
+fn bell() -> String {
+  yaml_parse.char(7)
+}
+
+private fn mistakes() -> List[Wrong] {
+  let b = bell()
+  let hidden = "the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"
+  [
+    Wrong("|\n a\n# {b}", "line 3, column 3: {hidden}"),
+    Wrong("[a]\n# {b}", "line 2, column 3: {hidden}"),
+    Wrong("a: [a, b", "line 1, column 4: this `[` is never closed: add its `]`"),
+    Wrong("a: \"\\\n", "line 1, column 4: the text that starts here never ends: a `\"` is missing"),
+    Wrong("a: 1\n... b\n", "line 2, column 5: nothing can follow `...` on its line"),
+    Wrong("%YAML 1.2\n%YAML 1.2\n---\n", "line 2, column 1: `%YAML` is written twice: keep one"),
+    Wrong("%YAML 2.0\n---\n", "line 1, column 1: `%YAML` takes one version that starts with 1: write `%YAML 1.2`"),
+    Wrong("%TAG !e\n---\n", "line 1, column 1: `%TAG` takes a name between `!` and what it stands for: write `%TAG !e! tag:example.com,2026:`"),
+    Wrong("%YAML 1.2\na: 1\n", "line 2, column 1: a line with `---` must follow the `%` lines; for a text that starts with `%`, use quotes"),
+    Wrong("# {b}\na: 1\n", "line 1, column 3: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("a: x{b}\n", "line 1, column 5: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("a: '{b}'\n", "line 1, column 5: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("a: \"{b}\"\n", "line 1, column 5: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("a: |\n  {b}\n", "line 2, column 3: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("a: b\n# x{b}", "line 2, column 4: the control character U+0007 can't be written as it is: use \"\\x07\", in double quotes"),
+    Wrong("name:Laval\ncity: Laval\n", "line 1, column 5: a space is missing after this `:`: a key is written `key: value`"),
+    Wrong("name\ncity: Laval\n", "line 2, column 5: a key can't be here, the value before it isn't finished: line the key up with the others, or put the whole text in quotes"),
+    Wrong("a: \"b\"#c\n", "line 1, column 7: a comment needs a space before its `#`"),
+    Wrong("a: 1\n[b\n", "line 2, column 1: this `[` is never closed: add its `]`"),
+    Wrong("a: \"b\" c\n", "line 1, column 8: `c` follows a value that has ended: put the whole text in quotes, or start a new line"),
+    Wrong("a:\n\tb: 1\n", "line 2, column 2: a tab indents this line: YAML only takes spaces there"),
+    Wrong("a: &x 1\nb: &y *x\n", "line 2, column 4: an alias can't have an anchor or a tag: they go where the value is written"),
+    Wrong("a: - 1\n", "line 1, column 4: a list can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("a: b: c\n", "line 1, column 4: a mapping can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("- &x - 1\n", "line 1, column 3: an anchor or a tag can't be on the same line as `-`: put it on the line above"),
+    Wrong("? &x ? 1\n", "line 1, column 3: an anchor or a tag can't be on the same line as `?`: put it on the line above"),
+    Wrong("a:\n    b: 1\n  c: 2\n", "line 3, column 3: this line has 2 spaces before it, and the lines it goes with have 0: line them up"),
+    Wrong("a: 1\n&x\nb: 1\n", "line 3, column 1: a key must follow its anchor or tag on the same line"),
+    Wrong("a: 1\n- b\n", "line 2, column 1: a list item among the keys of a mapping: indent it under its key, or give it a key"),
+    Wrong("a: 1\n\"b\nc\": 1\n", "line 2, column 1: a key must be on one line: write the line breaks as `\\n` between double quotes"),
+    Wrong("a: 1\nb:2\n", "line 2, column 2: a space is missing after `:`: write `b: 2`"),
+    Wrong("a: 1\nMontreal\n", "line 2, column 9: a `:` is missing after `Montreal`: a key is written `Montreal: value`"),
+    Wrong("a: 1\n\"b\"\n", "line 2, column 4: a `:` is missing after `\"b\"`: a key is written `\"b\": value`"),
+    Wrong("[1,,2]", "line 1, column 4: a `,` with nothing before it: remove it, or write the value (`null` for none)"),
+    Wrong("[a\n: b]", "line 2, column 1: inside `[ ]`, a key and its `:` must be on one line: put the pair in `\{ \}`"),
+    Wrong("[\"a\" \"b\"]", "line 1, column 6: `\"` where a `,` or a `]` was expected, for the `[` of line 1"),
+    Wrong("\{a: 1 ]", "line 1, column 7: `]` where a `,` or a `\}` was expected, for the `\{` of line 1"),
+    Wrong("a: [1, 2\nb: 3\n", "line 2, column 1: this line is inside the `[` of line 1: add the `]` it misses, or indent this line"),
+    Wrong("a: \{x: 1\nb: 3\n", "line 2, column 1: this line is inside the `\{` of line 1: add the `\}` it misses, or indent this line"),
+    Wrong("a: [1, 2", "line 1, column 4: this `[` is never closed: add its `]`"),
+    Wrong("\{a: 1", "line 1, column 1: this `\{` is never closed: add its `\}`"),
+    Wrong("[1,#c\n]", "line 1, column 4: a comment needs a space before its `#`"),
+    Wrong("&a &b c", "line 1, column 4: this value has two anchors: keep one"),
+    Wrong("!a !b c", "line 1, column 4: this value has two tags: keep one"),
+    Wrong("&a\n&b c: 1\n&d &e f", "line 3, column 4: this value has two anchors: keep one"),
+    Wrong("&a\n&b\nc", "line 2, column 1: this value has two anchors or two tags: keep one"),
+    Wrong("& a", "line 1, column 1: a name must follow `&`; for a text that starts with it, use quotes: \"&...\""),
+    Wrong("* a", "line 1, column 1: a name must follow `*`; for a text that starts with it, use quotes: \"*...\""),
+    Wrong("!<tag:x", "line 1, column 1: a tag that starts with `!<` ends with `>`: `!<tag:example.com,2026:city>`"),
+    Wrong("!e!x 1", "line 1, column 1: the tag name `!e!` isn't declared: add `%TAG !e! tag:example.com,2026:` and `---` before the document"),
+    Wrong("!!", "line 1, column 1: the tag `!!` needs a name after it, like `!!str`"),
+    Wrong("!!str\"a\"", "line 1, column 6: a space is missing before `\"`, after an anchor or a tag"),
+    Wrong("a: &x\n  b: *x\n", "line 2, column 6: `*x` is inside the value that `&x` names: a value can't contain itself"),
+    Wrong("a: &x 1\n*x: 2\n", "line 2, column 1: an alias used as a key needs a space before its `:`: write `*x :`"),
+    Wrong("a: *no\n", "line 1, column 4: nothing before this line is named `&no`; for a text that starts with `*`, use quotes: \"*no\""),
+    Wrong("a: -\n", "line 1, column 4: a list can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("[-]", "line 1, column 2: `-` can't be here by itself: for that text, use quotes"),
+    Wrong("[a, -, b]", "line 1, column 5: `-` can't be here by itself: for that text, use quotes"),
+    Wrong("]", "line 1, column 1: `]` without the bracket that opens it: for that text, use quotes"),
+    Wrong(", a", "line 1, column 1: `,` without the bracket that opens it: for that text, use quotes"),
+    Wrong("%a: 1", "line 1, column 6: a line with `---` must follow the `%` lines; for a text that starts with `%`, use quotes"),
+    Wrong("a: @b", "line 1, column 4: a text can't start with `@`: put it in quotes"),
+    Wrong("a: `b`", "line 1, column 4: a text can't start with ```: put it in quotes"),
+    Wrong("a: 'b", "line 1, column 4: the text that starts here never ends: a `'` is missing"),
+    Wrong("a: \"b", "line 1, column 4: the text that starts here never ends: a `\"` is missing"),
+    Wrong("a: \"b\n--- c\"", "line 2, column 1: a document can't end or start inside quotes: close the text first, or indent this line"),
+    Wrong("a: 'b\nc'\n", "line 2, column 1: this line is inside quotes that opened above: close them there, or indent this line more than the key it belongs to"),
+    Wrong("a: \"\\d\"", "line 1, column 5: `\\d` isn't an escape: write `\\\\` for a `\\`, or put the text in single quotes"),
+    Wrong("a: \"\\é\"", "line 1, column 5: `\\é` isn't an escape: write `\\\\` for a `\\`, or put the text in single quotes"),
+    Wrong("a: \"\\x1\"", "line 1, column 5: this escape needs 2 hexadecimal digits"),
+    Wrong("a: \"\\uD800\"", "line 1, column 5: this escape isn't a character of Unicode"),
+    Wrong("a: \"\\UFFFFFFFF\"", "line 1, column 5: this escape isn't a character of Unicode"),
+    Wrong("a: |x\n", "line 1, column 5: `x` can't follow `|`: the text starts on the next line, and only `-`, `+` or its indentation (1 to 9) goes here"),
+    Wrong("a: > b\n", "line 1, column 6: `b` can't follow `>`: the text starts on the next line"),
+    Wrong("a: |2- 5\n", "line 1, column 8: `5` can't follow `|2-`: the text starts on the next line"),
+    Wrong("a: |\n    \n  b\n", "line 3, column 1: the empty lines above have 4 spaces, more than this first line's 2: remove their spaces"),
+    Wrong("a: |\n\tb\n", "line 2, column 1: a tab indents this line: YAML only takes spaces there"),
+    Wrong("a: 1\na: 2\n", "line 2, column 1: the key `a` is already in this mapping, on line 1: remove one of them"),
+    Wrong("a: \"\\", "line 1, column 4: the text that starts here never ends: a `\"` is missing"),
+    Wrong("a: |#c\n", "line 1, column 5: `#` can't follow `|`: the text starts on the next line, and only `-`, `+` or its indentation (1 to 9) goes here"),
+    Wrong("? a\n- b\n", "line 2, column 1: a list item among the keys of a mapping: indent it under its key, or give it a key"),
+    Wrong("a: 1\n b: 2\n", "line 2, column 3: a key can't be here, the value before it isn't finished: line the key up with the others, or put the whole text in quotes"),
+    Wrong("- a\nb: 1\n", "line 2, column 1: `b` doesn't belong to what is above: check the indentation"),
+    Wrong("a:\n- 1\n  b: 1\n", "line 3, column 4: a key can't be here, the value before it isn't finished: line the key up with the others, or put the whole text in quotes"),
+    Wrong("--- a: 1\n", "line 1, column 5: a mapping can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("--- - 1\n", "line 1, column 5: a list can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("- |\n a\nb\n", "line 3, column 1: `b` doesn't belong to what is above: check the indentation"),
+    Wrong("a: 1 2: 3\n", "line 1, column 4: a mapping can't start on this line: put it on the next one, indented, or put the text in quotes"),
+    Wrong("{"k".repeat(1100)}: 1\n", "line 1, column 1: a key longer than 1024 characters needs `? ` before it, and its `:` on the next line"),
+    Wrong("- {"k".repeat(1100)}: 1\n", "line 1, column 3: a key longer than 1024 characters needs `? ` before it, and its `:` on the next line"),
+  ]
+}
+
+fn test_messages_say_where_and_what_to_write() {
+  for w in mistakes() {
+    match yaml.parse(w.yaml) {
+      ok(v) -> assert(false, "{w.yaml} was read as {v.encode()}")
+      err(e) -> assert_eq(e.message, w.message)
+    }
+  }
+}
+
+fn test_failures_have_the_line_and_the_column() {
+  match yaml.parse("a: 1\nb: [1\n") {
+    ok(_) -> assert(false, "read")
+    err(e) -> {
+      assert(match e.kind {
+        Invalid -> true
+        _ -> false
+      })
+      assert_eq(e.fields["line"] ?? "", "2")
+      assert_eq(e.fields["column"] ?? "", "4")
+    }
+  }
+}
+
+fn test_escapes() -> ! {
+  let all = "\"\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\0\\x41\\u00e9\\U0001F600\\uD83D\\uDE00\\\n   x\""
+  var wanted = ""
+  for code in [7, 8, 9, 10, 11, 12, 13, 27, 32, 34, 47, 92, 0x85, 0xA0, 0x2028, 0x2029, 0, 65, 0xE9, 0x1F600, 0x1F600, 120] {
+    wanted += yaml_parse.char(code)
+  }
+  assert_eq(yaml.parse(all).as_string() ?? "", wanted)
+}
+
+fn test_a_byte_order_mark_is_skipped() -> ! {
+  let mark = yaml_parse.char(0xFEFF)
+  assert_eq(yaml.to_json("{mark}a: 1\n"), '{"a":1}')
+  assert_eq(yaml.to_json("{mark}"), "null")
+  assert_eq(yaml.parse_all("a\n...\n{mark}b\n").len(), 2)
+}
+
+fn test_every_line_break() -> ! {
+  assert_eq(yaml.to_json("a: 1\r\nb: |\r\n  x\r\n  y\r\n"), '{"a":1,"b":"x\\ny\\n"}')
+  assert_eq(yaml.to_json("a: 1\rb: 2\r"), '{"a":1,"b":2}')
+}
