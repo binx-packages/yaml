@@ -138,7 +138,7 @@ fn test_words_of_old_readers() -> ! {
 
 fn test_the_kind_of_quotes() -> ! {
   assert_eq(plain('["\\"a\\": b","a\\\\ #b","it\'s: x"]'), "- '\"a\": b'\n- 'a\\ #b'\n- \"it's: x\"\n")
-  let single = yaml.WriteOptions(quote: "single")
+  let single = yaml.WriteOptions(quote: yaml.Single)
   assert_eq(write('["no","it\'s: x","a\\u0007","a\\tb"]', single), "- 'no'\n- 'it''s: x'\n- \"a\\x07\"\n- 'a\tb'\n")
   assert_eq(write('{"a":"b","n":1}', yaml.WriteOptions(quote_all: true)), "\"a\": \"b\"\n\"n\": 1\n")
 }

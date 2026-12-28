@@ -259,8 +259,8 @@ When a required key is missing, or several values are wrong at once, the message
 | `rename` | `{}` | Other names for keys, by the name in the file: `{"max-size": "max_size"}` |
 | `yaml_1_1` | `false` | Reads YAML 1.1's words and numbers too ([below](#what-each-text-means)) |
 | `merge` | `true` | `<<: *base` brings the keys of `base`. When false, `<<` is a key like the others |
-| `duplicates` | `"error"` | A key written twice: `"error"`, `"first"` or `"last"` |
-| `non_finite` | `"error"` | `.inf` and `.nan`, which JSON doesn't have: `"error"`, `"null"` or `"text"` |
+| `duplicates` | `yaml.RefuseTwice` | A key written twice: a failure, `yaml.KeepFirst` or `yaml.KeepLast` |
+| `non_finite` | `yaml.Refuse` | `.inf` and `.nan`, which JSON doesn't have: a failure, `yaml.AsNull` or `yaml.AsText` |
 | `max_size` | 64 MB | The longest text, in bytes. 0: no limit |
 | `max_depth` | 512 | How many lists and mappings can be inside each other. A type can go 200 deep, `json.decode`'s own limit |
 | `max_aliases` | 10 MB | What aliases may add to a document, in bytes. 0: no limit |
@@ -279,7 +279,7 @@ When a required key is missing, or several values are wrong at once, the message
 | `sort_keys` | `false` | Keys in alphabetical order, instead of their own |
 | `skip_empty` | `false` | Leaves out keys whose value is null, `""`, `[]` or `{}` |
 | `rename` | `{}` | Other names for keys: `{"max_size": "max-size"}` |
-| `quote` | `"double"` | The quotes to use when a text needs some, or `"single"` |
+| `quote` | `yaml.Double` | The quotes to use when a text needs some, or `yaml.Single` |
 | `quote_all` | `false` | Quotes around every text |
 | `blocks` | `true` | Texts of several lines as `\|` blocks, or in quotes with `\n` |
 | `null_text` | `"null"` | How null is written: `"null"`, `"~"` or `""` |

@@ -306,7 +306,7 @@ fn test_windows_line_breaks_stay() -> ! {
 }
 
 fn test_new_parts_follow_the_style() -> ! {
-  let single = yaml.WriteOptions(quote: "single", short_lists: 40)
+  let single = yaml.WriteOptions(quote: yaml.Single, short_lists: 40)
   assert_eq(doc("a: 1\n").with_style(single).set("b", "no").set("c", [1, 2]).text(), "a: 1\nb: 'no'\nc: [1, 2]\n")
   let kebab = yaml.WriteOptions(skip_empty: true, rename: {"max_size": "max-size"})
   assert_eq(doc("a: []\n").with_style(kebab).set("b", {"max_size": "1", "x": ""}).push("a", {"x": "", "y": "z"}).text(), "a: [\{y: z\}]\nb:\n  max-size: \"1\"\n")

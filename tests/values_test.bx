@@ -100,8 +100,8 @@ fn test_non_finite() {
   let text = "a: .inf\n"
   let why = "line 1, column 4: `.inf` can't be read here, as JSON has no such number: put it in quotes, or read it with `yaml.open`, whose `float()` gives it (the setting is non_finite)"
   assert_eq(both(text, yaml.Options()), "{why} / {why}")
-  assert_eq(both(text, yaml.Options(non_finite: "text")), '{"a":".inf"} .inf')
-  assert(both(text, yaml.Options(non_finite: "null")).starts_with('{"a":null} / '))
+  assert_eq(both(text, yaml.Options(non_finite: yaml.AsText)), '{"a":".inf"} .inf')
+  assert(both(text, yaml.Options(non_finite: yaml.AsNull)).starts_with('{"a":null} / '))
 }
 
 // ================================================================ keys
@@ -116,8 +116,8 @@ fn test_duplicate_keys() {
   let text = "a: one\nb: x\na: two\n"
   let why = "line 3, column 1: the key `a` is already in this mapping, on line 1: remove one of them"
   assert_eq(both(text, yaml.Options()), "{why} / {why}")
-  assert_eq(both(text, yaml.Options(duplicates: "first")), '{"a":"one","b":"x"} one')
-  assert_eq(both(text, yaml.Options(duplicates: "last")), '{"a":"two","b":"x"} two')
+  assert_eq(both(text, yaml.Options(duplicates: yaml.KeepFirst)), '{"a":"one","b":"x"} one')
+  assert_eq(both(text, yaml.Options(duplicates: yaml.KeepLast)), '{"a":"two","b":"x"} two')
   assert_eq(json("\{a: 1, \"a\": 2\}"), "line 1, column 8: the key `a` is already in this mapping, on line 1: remove one of them")
 }
 
@@ -153,7 +153,7 @@ fn test_merges() {
   assert_eq(json("<<: [\{a: 1\}, 5]"), "line 1, column 14: `<<` takes mappings only, and this isn't one")
   assert_eq(json("<<: \{a: 1\}\n<<: \{b: 1\}"), "line 2, column 1: `<<` is twice in this mapping: write one, with a list: `<<: [*first, *second]`")
   assert_eq(both("<<: \{a: q\}\n", yaml.Options(merge: false)).slice(0, 18), '{"<<":{"a":"q"}} /')
-  assert_eq(both("<<: \{a: q\}\n<<: \{b: r\}\n", yaml.Options(duplicates: "last")), '{"a":"q","b":"r"} q')
+  assert_eq(both("<<: \{a: q\}\n<<: \{b: r\}\n", yaml.Options(duplicates: yaml.KeepLast)), '{"a":"q","b":"r"} q')
 }
 
 // ================================================================ hostile texts

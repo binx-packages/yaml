@@ -30,7 +30,7 @@ fn styles() -> List[yaml.WriteOptions] {
     yaml.WriteOptions(),
     yaml.WriteOptions(flow: true),
     yaml.WriteOptions(indent: 4, indent_lists: false, short_lists: 60),
-    yaml.WriteOptions(quote: "single", blocks: false, null_text: "~"),
+    yaml.WriteOptions(quote: yaml.Single, blocks: false, null_text: "~"),
   ]
 }
 

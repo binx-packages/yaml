@@ -46,6 +46,30 @@ import writing.write
 
 // ================================================================ settings
 
+// A key written twice in a mapping.
+enum Twice {
+  // A failure, with the line.
+  RefuseTwice = "error"
+  KeepFirst = "first"
+  KeepLast = "last"
+}
+
+// `.inf` and `.nan`, which JSON doesn't have.
+enum NotFinite {
+  // A failure, with the line.
+  Refuse = "error"
+  // Read as null: for a field that's a `Float?`.
+  AsNull = "null"
+  // Read as the text that's written, ".inf".
+  AsText = "text"
+}
+
+// The quotes for a text that needs some.
+enum Quotes {
+  Double = "double"
+  Single = "single"
+}
+
 // How a text is read.
 type Options {
   // Refuse keys that the type doesn't have (`decode` only).
@@ -62,11 +86,11 @@ type Options {
   // `<<: *base` brings the keys of `base`. When false, `<<` is a key.
   merge: Bool = true
 
-  // A key written twice in a mapping: "error", "first" or "last".
-  duplicates: String = "error"
+  // A key written twice in a mapping.
+  duplicates: Twice = RefuseTwice
 
-  // `.inf` and `.nan`, which JSON doesn't have: "error", "null" or "text".
-  non_finite: String = "error"
+  // What `.inf` and `.nan` become.
+  non_finite: NotFinite = Refuse
 
   // The whole text at most this many bytes (0: no limit).
   max_size: Int = 67_108_864
@@ -99,8 +123,8 @@ type WriteOptions {
   // Keys in alphabetical order instead of their own.
   sort_keys: Bool = false
 
-  // The quotes for a text that needs some: "double" or "single".
-  quote: String = "double"
+  // The quotes for a text that needs some.
+  quote: Quotes = Double
 
   // Quotes around every text, needed or not.
   quote_all: Bool = false
@@ -125,12 +149,12 @@ type WriteOptions {
 }
 
 private fn rules(o: Options) -> values.Rules {
-  values.Rules(o.merge, o.yaml_1_1, o.duplicates, o.non_finite, o.max_aliases, o.max_depth, o.rename)
+  values.Rules(o.merge, o.yaml_1_1, o.duplicates.text(), o.non_finite.text(), o.max_aliases, o.max_depth, o.rename)
 }
 
 private fn style(o: WriteOptions) -> write.Style {
   let indent = o.indent < 1 ? 1 : o.indent > 9 ? 9 : o.indent
-  write.Style(indent, o.indent_lists, o.flow, o.short_lists, o.sort_keys, o.quote, o.quote_all, o.blocks, o.null_text, o.old_readers, o.rename)
+  write.Style(indent, o.indent_lists, o.flow, o.short_lists, o.sort_keys, o.quote.text(), o.quote_all, o.blocks, o.null_text, o.old_readers, o.rename)
 }
 
 // The nodes of a text. Line breaks written as \r\n or \r count as \n.
