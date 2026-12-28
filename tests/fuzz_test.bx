@@ -16,7 +16,7 @@ type Sample {
 }
 
 fn samples() -> List[Sample]! {
-  let all: List[Sample]? = json.decode(fs.read("testdata/yaml-test-suite/cases.json"))
+  let all: List[Sample]? = json.decode(fs.read("tests/data/yaml-test-suite/cases.json"))
   all ?? []
 }
 

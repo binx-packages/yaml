@@ -9,7 +9,7 @@ python3 bench/make_input.py
 
 for turn in 1 2 3; do
   echo "== turn $turn"
-  binx bench yaml_bench.bx
+  binx bench bench/yaml_bench.bx
   (cd bench/go && go test -bench . -benchtime 1s | grep Benchmark)
   bench/rust/target/release/yamlbench
 done

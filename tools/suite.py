@@ -1,7 +1,7 @@
-"""Packs the YAML test suite into testdata/yaml-test-suite/cases.json.
+"""Packs the YAML test suite into tests/data/yaml-test-suite/cases.json.
 
     git clone --depth 1 -b data https://github.com/yaml/yaml-test-suite suite
-    python3 -I tools/suite.py suite testdata/yaml-test-suite/cases.json
+    python3 -I tools/suite.py suite tests/data/yaml-test-suite/cases.json
 
 One object per case: its id, name, YAML, expected events, whether it must be
 refused, and the JSON it stands for when the suite gives one.

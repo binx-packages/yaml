@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests, the 402 cases of the YAML test suite among them, and requires every line of the package to run. A change to the reader must keep every case of the suite passing. A change to `yaml_edit.bx` also passes `fuzz_test.bx` with more rounds than it has by default. `interop/` compares with Go's yaml.v3 and goccy/go-yaml on random values. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with `binx bench` numbers before and after.
+Every change comes with a test, and `./test.sh` passes: it runs the tests, the 402 cases of the YAML test suite among them, and requires every line of the package to run. A change to the reader must keep every case of the suite passing. A change to `yaml_edit.bx` also passes `tests/fuzz_test.bx` with more rounds than it has by default. `interop/` compares with Go's yaml.v3 and goccy/go-yaml on random values. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with `binx bench` numbers before and after.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

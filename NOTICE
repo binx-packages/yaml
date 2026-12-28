@@ -6,8 +6,8 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 It was written from the YAML 1.2.2 specification (https://yaml.org/spec/1.2.2/).
 No code was copied from another YAML library.
 
-testdata/yaml-test-suite/cases.json holds the 402 cases of the YAML test suite
+tests/data/yaml-test-suite/cases.json holds the 402 cases of the YAML test suite
 (https://github.com/yaml/yaml-test-suite, its data branch, commit
 6ad3d2c62885d82fc349026c136ef560838fdf3d), packed into one file by
 tools/suite.py. Copyright (c) 2016-2020 Ingy döt Net, under the MIT License,
-whose text is in testdata/yaml-test-suite/LICENSE.
+whose text is in tests/data/yaml-test-suite/LICENSE.

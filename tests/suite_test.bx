@@ -20,7 +20,7 @@ type Case {
 }
 
 private fn cases() -> List[Case]! {
-  let all: List[Case]? = json.decode(fs.read("testdata/yaml-test-suite/cases.json"))
+  let all: List[Case]? = json.decode(fs.read("tests/data/yaml-test-suite/cases.json"))
   all ?? []
 }
 

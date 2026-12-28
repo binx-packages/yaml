@@ -2,7 +2,7 @@
 //
 //	go run . make 3000 1 > cases.json     random values, as each library writes them
 //	go run . read ours.json               reads what BinX wrote with both libraries
-//	go run . suite ../../testdata/yaml-test-suite/cases.json   the test suite's cases, with both
+//	go run . suite ../../tests/data/yaml-test-suite/cases.json   the test suite's cases, with both
 //	go run . damage cases.json 5 1 > d.json   the test suite's texts, damaged, and what yaml.v3 says of them
 package main
 
