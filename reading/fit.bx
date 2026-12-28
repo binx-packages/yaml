@@ -1,5 +1,5 @@
 /*
-  yaml_fit.bx: why a document doesn't fill a type. An inner part of the
+  reading/fit.bx: why a document doesn't fill a type. An inner part of the
   yaml package: use `import yaml`.
 
   `json.decode` fills a type and gives none when it can't, without saying
@@ -14,8 +14,8 @@
 */
 
 import jsonvalue
-import yaml_parse.{Tree}
-import yaml_values.{JsonText, Rules}
+import reading.parse.{Tree}
+import reading.values.{JsonText, Rules}
 
 // ================================================================ finding the value at fault
 
@@ -67,12 +67,12 @@ private type Finder {
     let from = self.j.spots[i + 1]
     let to = self.j.spots[i + 2]
     let kind = self.t.kind(self.t.real(id))
-    if kind == yaml_parse.SCALAR {
+    if kind == parse.SCALAR {
       self.kinds(before, after, id)
       return
     }
 
-    let list = kind == yaml_parse.SEQUENCE
+    let list = kind == parse.SEQUENCE
     let open = list ? "[" : "\{"
     let close = list ? "]" : "\}"
     self.attempt(before + open + close + after)
@@ -115,8 +115,8 @@ fn why[T](t: Tree, root: Int, j: JsonText, most: Int, fits: fn(String) -> Bool) 
   }
   let id = f.found == 0 ? root : f.found
   let path = path_of(t, root, id)
-  let line = yaml_parse.line_of(t.s, t.start(id))
-  let column = yaml_parse.column_of(t.s, t.start(id))
+  let line = parse.line_of(t.s, t.start(id))
+  let column = parse.column_of(t.s, t.start(id))
   Invalid("line {line}, column {column}: {problem(t, id, path, f.wanted)}", {"line": "{line}", "column": "{column}", "path": path})
 }
 
@@ -126,8 +126,8 @@ private fn problem(t: Tree, id: Int, path: String, wanted: String) -> String {
   let real = t.real(id)
   let kind = t.kind(real)
   let name = path == "" ? "the document" : "`{path}`"
-  let same = kind == yaml_parse.MAPPING and wanted == MAP or kind == yaml_parse.SEQUENCE and wanted == LIST
-  if kind == yaml_parse.MAPPING and (same or wanted == "" or wanted == NOTHING) {
+  let same = kind == parse.MAPPING and wanted == MAP or kind == parse.SEQUENCE and wanted == LIST
+  if kind == parse.MAPPING and (same or wanted == "" or wanted == NOTHING) {
     let keys = keys_of(t, real)
     let has = keys.len() == 0 ? "It has no keys" : "Its keys are {keys.join(", ")}"
     return "{name} doesn't fit its type: a key that has no default value is missing, or several values are of another kind. {has}"
@@ -136,24 +136,24 @@ private fn problem(t: Tree, id: Int, path: String, wanted: String) -> String {
     return "{name} doesn't fit its type"
   }
 
-  let m = kind == yaml_parse.SCALAR ? yaml_values.meaning(t, real, false) : yaml_values.MISFIT
-  let text = kind == yaml_parse.SCALAR ? t.text(real) : ""
-  let found = if kind == yaml_parse.MAPPING {
+  let m = kind == parse.SCALAR ? values.meaning(t, real, false) : values.MISFIT
+  let text = kind == parse.SCALAR ? t.text(real) : ""
+  let found = if kind == parse.MAPPING {
     "a mapping"
-  } else if kind == yaml_parse.SEQUENCE {
+  } else if kind == parse.SEQUENCE {
     "a list"
-  } else if m == yaml_values.NULL {
+  } else if m == values.NULL {
     "empty"
   } else {
     "`{text}`"
   }
-  let number = m == yaml_values.NUMBER or m == yaml_values.ODD_NUMBER
-  let old = yaml_values.plain_meaning(text, 0, text.len(), true)
+  let number = m == values.NUMBER or m == values.ODD_NUMBER
+  let old = values.plain_meaning(text, 0, text.len(), true)
   match wanted {
     "0" -> number ? "{name} must be a whole number that fits in 64 bits, and it is {found}" : "{name} must be a number, and it is {found}"
     "true" -> {
-      if old == yaml_values.TRUE or old == yaml_values.FALSE {
-        return "{name} must be true or false, and `{text}` is a text in YAML 1.2: write `{old == yaml_values.TRUE}` (or read the file with the setting yaml_1_1)"
+      if old == values.TRUE or old == values.FALSE {
+        return "{name} must be true or false, and `{text}` is a text in YAML 1.2: write `{old == values.TRUE}` (or read the file with the setting yaml_1_1)"
       }
       "{name} must be `true` or `false`, and it is {found}"
     }
@@ -161,8 +161,8 @@ private fn problem(t: Tree, id: Int, path: String, wanted: String) -> String {
     "null" -> "{name} must be a mapping, and it is {found}"
     "\{\}" -> "{name} must be a mapping, and it is {found}"
     "\"x\"" -> {
-      if kind != yaml_parse.SCALAR or m == yaml_values.NULL {
-        return "{name} must be a text, and it is {found}{m == yaml_values.NULL ? ": write `\"\"` for an empty text" : ""}"
+      if kind != parse.SCALAR or m == values.NULL {
+        return "{name} must be a text, and it is {found}{m == values.NULL ? ": write `\"\"` for an empty text" : ""}"
       }
       "{name} must be a text, and {found} isn't one: put it in quotes, `\"{text}\"`"
     }
@@ -183,10 +183,10 @@ private fn keys_of(t: Tree, map: Int) -> List[String] {
 // The path of node `id`, as `set` takes it; "" for the whole document.
 private fn path_of(t: Tree, from: Int, id: Int) -> String {
   var c = t.child(t.real(from))
-  if from == id or t.kind(t.real(from)) == yaml_parse.SCALAR {
+  if from == id or t.kind(t.real(from)) == parse.SCALAR {
     return ""
   }
-  let is_map = t.kind(t.real(from)) == yaml_parse.MAPPING
+  let is_map = t.kind(t.real(from)) == parse.MAPPING
   var i = 0
   while c != 0 {
     let v = is_map ? t.next(c) : c
@@ -215,7 +215,7 @@ private fn key_step(name: String) -> String {
 */
 fn check_keys(t: Tree, root: Int, id: Int, kept: jsonvalue.Value, rules: Rules) -> ! {
   let real = t.real(id)
-  if t.kind(real) == yaml_parse.SEQUENCE {
+  if t.kind(real) == parse.SEQUENCE {
     let items = kept.items()
     var c = t.child(real)
     for item in items {
@@ -223,11 +223,11 @@ fn check_keys(t: Tree, root: Int, id: Int, kept: jsonvalue.Value, rules: Rules) 
       c = t.next(c)
     }
   }
-  if t.kind(real) != yaml_parse.MAPPING or not kept.is_object() {
+  if t.kind(real) != parse.MAPPING or not kept.is_object() {
     return
   }
 
-  let e = yaml_values.entries(t, real, rules)
+  let e = values.entries(t, real, rules)
   for i in 0..e.names.len() {
     let name = e.names[i]
     match kept.get(name) {
@@ -237,7 +237,7 @@ fn check_keys(t: Tree, root: Int, id: Int, kept: jsonvalue.Value, rules: Rules) 
         let near = nearest(name, kept.keys(), e.names)
         let help = near == "" ? "the keys it takes are {kept.keys().join(", ")}" : "did you mean `{near}`?"
         let at = t.start(e.vals[i])
-        return Invalid("line {yaml_parse.line_of(t.s, at)}: nothing takes the key `{path}`: {help}", {"line": "{yaml_parse.line_of(t.s, at)}", "path": path})
+        return Invalid("line {parse.line_of(t.s, at)}: nothing takes the key `{path}`: {help}", {"line": "{parse.line_of(t.s, at)}", "path": path})
       }
     }
   }

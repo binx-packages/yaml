@@ -1,9 +1,9 @@
 /*
-  yaml_parse.bx: YAML text into a flat tree. An inner part of the yaml
+  reading/parse.bx: YAML text into a flat tree. An inner part of the yaml
   package: use `import yaml`.
 
   The reader goes through the text once, by indentation, as YAML 1.2.2
-  describes it. Every node keeps where it is in the text, so `yaml_edit`
+  describes it. Every node keeps where it is in the text, so `edit`
   can change one value and leave each other byte alone, and a failure can
   say its line.
 

@@ -30,19 +30,19 @@
     - a node
     - text in UTF-16 and UTF-32
 
-  The work is in the files beside this one: yaml_parse (text to nodes),
-  yaml_values (nodes to values), yaml_fit (why a type isn't filled),
-  yaml_write (values to text) and yaml_edit (changes in place).
+  The work is in two folders. In reading: parse (text to nodes), values
+  (nodes to values) and fit (why a type isn't filled). In writing: write
+  (values to text) and edit (changes in place).
 */
 
 import base64
 import json
 import jsonvalue
-import yaml_edit
-import yaml_fit
-import yaml_parse
-import yaml_values
-import yaml_write
+import writing.edit
+import reading.fit
+import reading.parse
+import reading.values
+import writing.write
 
 // ================================================================ settings
 
@@ -124,25 +124,25 @@ type WriteOptions {
   start: Bool = false
 }
 
-private fn rules(o: Options) -> yaml_values.Rules {
-  yaml_values.Rules(o.merge, o.yaml_1_1, o.duplicates, o.non_finite, o.max_aliases, o.max_depth, o.rename)
+private fn rules(o: Options) -> values.Rules {
+  values.Rules(o.merge, o.yaml_1_1, o.duplicates, o.non_finite, o.max_aliases, o.max_depth, o.rename)
 }
 
-private fn style(o: WriteOptions) -> yaml_write.Style {
+private fn style(o: WriteOptions) -> write.Style {
   let indent = o.indent < 1 ? 1 : o.indent > 9 ? 9 : o.indent
-  yaml_write.Style(indent, o.indent_lists, o.flow, o.short_lists, o.sort_keys, o.quote, o.quote_all, o.blocks, o.null_text, o.old_readers, o.rename)
+  write.Style(indent, o.indent_lists, o.flow, o.short_lists, o.sort_keys, o.quote, o.quote_all, o.blocks, o.null_text, o.old_readers, o.rename)
 }
 
 // The nodes of a text. Line breaks written as \r\n or \r count as \n.
-private fn read(text: String, o: Options) -> yaml_parse.Tree! {
+private fn read(text: String, o: Options) -> parse.Tree! {
   let s = text.contains("\r") ? text.replace("\r\n", "\n").replace("\r", "\n") : text
-  yaml_parse.read(s, yaml_parse.Limits(o.max_size, o.max_depth))
+  parse.read(s, parse.Limits(o.max_size, o.max_depth))
 }
 
 // The one document of a text; 0 when it's empty.
-private fn only(t: yaml_parse.Tree) -> Int! {
+private fn only(t: parse.Tree) -> Int! {
   if t.roots.len() > 1 {
-    let line = yaml_parse.line_of(t.s, t.start(t.roots[1]))
+    let line = parse.line_of(t.s, t.start(t.roots[1]))
     return Invalid("the text has {t.roots.len()} documents, the second at line {line}: read them with `parse_all` or `decode_all`")
   }
   t.roots.first() ?? 0
@@ -180,13 +180,13 @@ fn decode_all_with[T](text: String, o: Options) -> List[T]! {
   out
 }
 
-private fn fill[T](t: yaml_parse.Tree, id: Int, o: Options) -> T! {
-  let written = id == 0 ? yaml_values.JsonText("null", []) : yaml_values.json(t, id, rules(o), false)
+private fn fill[T](t: parse.Tree, id: Int, o: Options) -> T! {
+  let written = id == 0 ? values.JsonText("null", []) : values.json(t, id, rules(o), false)
   let got: T? = json.decode(written.text)
   match got {
     some(v) -> {
       if o.known_keys and id != 0 {
-        yaml_fit.check_keys(t, id, id, jsonvalue.from(v), rules(o))?
+        fit.check_keys(t, id, id, jsonvalue.from(v), rules(o))?
       }
       v
     }
@@ -196,8 +196,8 @@ private fn fill[T](t: yaml_parse.Tree, id: Int, o: Options) -> T! {
       match empty {
         some(v) -> v
         none -> {
-          let again = id == 0 ? written : yaml_values.json(t, id, rules(o), true)
-          yaml_fit.why(t, id, again, o.max_search, fn(text) => fits(text, got))
+          let again = id == 0 ? written : values.json(t, id, rules(o), true)
+          fit.why(t, id, again, o.max_search, fn(text) => fits(text, got))
         }
       }
     }
@@ -244,7 +244,7 @@ fn parse(text: String) -> jsonvalue.Value! {
 fn parse_with(text: String, o: Options) -> jsonvalue.Value! {
   let t = read(text, o)
   let root = only(t)
-  root == 0 ? jsonvalue.Null : yaml_values.value(t, root, rules(o))
+  root == 0 ? jsonvalue.Null : values.value(t, root, rules(o))
 }
 
 // Every document of a text: those between `---` lines.
@@ -256,7 +256,7 @@ fn parse_all_with(text: String, o: Options) -> List[jsonvalue.Value]! {
   let t = read(text, o)
   var out: List[jsonvalue.Value] = []
   for root in t.roots {
-    out.push(yaml_values.value(t, root, rules(o)))
+    out.push(values.value(t, root, rules(o)))
   }
   out
 }
@@ -273,7 +273,7 @@ fn valid(text: String) -> Bool {
 fn to_json(text: String) -> String! {
   let t = read(text, Options())
   let root = only(t)
-  root == 0 ? "null" : yaml_values.json(t, root, rules(Options()), false).text
+  root == 0 ? "null" : values.json(t, root, rules(Options()), false).text
 }
 
 // ================================================================ writing
@@ -317,7 +317,7 @@ fn write(v: jsonvalue.Value) -> String {
 }
 
 fn write_with(v: jsonvalue.Value, o: WriteOptions) -> String {
-  let text = yaml_write.document(o.skip_empty ? yaml_write.without_empty(v) : v, style(o))
+  let text = write.document(o.skip_empty ? write.without_empty(v) : v, style(o))
   o.start ? "---\n" + text : text
 }
 
@@ -334,7 +334,7 @@ fn write_with(v: jsonvalue.Value, o: WriteOptions) -> String {
   `["a key.with dots"].x`; "" is the whole document.
 */
 type Document {
-  tree: yaml_parse.Tree
+  tree: parse.Tree
   options: Options
   // How new parts are written; their indentation is the file's own.
   style: WriteOptions
@@ -360,7 +360,7 @@ type Document {
   // The same text, with paths about document `i` (from 0).
   fn document(self, i: Int) -> Document! {
     if i < 0 or i >= self.count() {
-      return NotFound("there is no document {i}: the text has {yaml_parse.plural(self.count(), "document")}, from 0")
+      return NotFound("there is no document {i}: the text has {parse.plural(self.count(), "document")}, from 0")
     }
     var d = self
     d.index = i
@@ -409,7 +409,7 @@ type Document {
   }
 
   fn set_value(self, path: String, v: jsonvalue.Value) -> Document! {
-    self.changed_to(yaml_edit.set(self.tree, self.id(), path, self.clean(v), style(self.style)))
+    self.changed_to(edit.set(self.tree, self.id(), path, self.clean(v), style(self.style)))
   }
 
   // Sets every key of `value` in the mapping at a path; mappings go into
@@ -426,44 +426,44 @@ type Document {
     let keys = v.keys()
     let items = v.items()
     for i in 0..keys.len() {
-      d = d.merge_value(path + yaml_edit.quoted_step(keys[i]), items[i])
+      d = d.merge_value(path + edit.quoted_step(keys[i]), items[i])
     }
     d
   }
 
   // Puts YAML as you wrote it at a path: an alias, an anchor, a tag.
   fn set_yaml(self, path: String, text: String) -> Document! {
-    self.changed_to(yaml_edit.set_yaml(self.tree, self.id(), path, text, style(self.style)))
+    self.changed_to(edit.set_yaml(self.tree, self.id(), path, text, style(self.style)))
   }
 
   // Adds an item at the end of the list at a path, made if it's missing.
   fn push(self, path: String, value: Json) -> Document! {
-    self.changed_to(yaml_edit.insert(self.tree, self.id(), path, none, self.clean(jsonvalue.parse(value)), style(self.style)))
+    self.changed_to(edit.insert(self.tree, self.id(), path, none, self.clean(jsonvalue.parse(value)), style(self.style)))
   }
 
   // Adds an item before item `i` of the list at a path.
   fn insert(self, path: String, i: Int, value: Json) -> Document! {
-    self.changed_to(yaml_edit.insert(self.tree, self.id(), path, i, self.clean(jsonvalue.parse(value)), style(self.style)))
+    self.changed_to(edit.insert(self.tree, self.id(), path, i, self.clean(jsonvalue.parse(value)), style(self.style)))
   }
 
   // Removes a key or an item, with the comments right above and beside it.
   fn remove(self, path: String) -> Document! {
-    self.changed_to(yaml_edit.remove(self.tree, self.id(), path, style(self.style)))
+    self.changed_to(edit.remove(self.tree, self.id(), path, style(self.style)))
   }
 
   // Gives the key at a path another name.
   fn rename(self, path: String, name: String) -> Document! {
-    self.changed_to(yaml_edit.rename(self.tree, self.id(), path, name, style(self.style)))
+    self.changed_to(edit.rename(self.tree, self.id(), path, name, style(self.style)))
   }
 
   // Sets the comment at the end of a value's line; "" removes it.
   fn set_comment(self, path: String, comment: String) -> Document! {
-    self.changed_to(yaml_edit.set_beside(self.tree, self.id(), path, comment))
+    self.changed_to(edit.set_beside(self.tree, self.id(), path, comment))
   }
 
   // Sets the comment on the lines above a key or an item; "" removes it.
   fn set_comment_above(self, path: String, comment: String) -> Document! {
-    self.changed_to(yaml_edit.set_above(self.tree, self.id(), path, comment))
+    self.changed_to(edit.set_above(self.tree, self.id(), path, comment))
   }
 
   // The node of the document that paths are about, 0 for an empty text.
@@ -472,7 +472,7 @@ type Document {
   }
 
   private fn clean(self, v: jsonvalue.Value) -> jsonvalue.Value {
-    self.style.skip_empty ? yaml_write.without_empty(v) : v
+    self.style.skip_empty ? write.without_empty(v) : v
   }
 
   private fn changed_to(self, text: String) -> Document! {
@@ -500,7 +500,7 @@ fn open_with(text: String, o: Options) -> Document! {
   An alias reads as what it stands for.
 */
 type Node {
-  tree: yaml_parse.Tree
+  tree: parse.Tree
   id: Int
   parent: Int
   options: Options
@@ -516,14 +516,14 @@ type Node {
     if real == 0 {
       return "missing"
     }
-    if kind != yaml_parse.SCALAR {
-      return kind == yaml_parse.MAPPING ? "mapping" : "list"
+    if kind != parse.SCALAR {
+      return kind == parse.MAPPING ? "mapping" : "list"
     }
     let m = self.meaning()
-    if m >= yaml_values.NUMBER {
+    if m >= values.NUMBER {
       return "number"
     }
-    m == yaml_values.NULL ? "null" : m == yaml_values.TRUE or m == yaml_values.FALSE ? "bool" : "text"
+    m == values.NULL ? "null" : m == values.TRUE or m == values.FALSE ? "bool" : "text"
   }
 
   // ---- the value
@@ -548,10 +548,10 @@ type Node {
   fn float(self) -> Float? {
     let m = self.meaning()
     let infinite = 1e308 * 10.0
-    if m == yaml_values.INFINITE or m == yaml_values.MINUS_INFINITE {
-      return m == yaml_values.INFINITE ? infinite : -infinite
+    if m == values.INFINITE or m == values.MINUS_INFINITE {
+      return m == values.INFINITE ? infinite : -infinite
     }
-    if m == yaml_values.NOT_A_NUMBER {
+    if m == values.NOT_A_NUMBER {
       return infinite - infinite
     }
     match self.number() {
@@ -569,10 +569,10 @@ type Node {
 
   fn bool(self) -> Bool? {
     let m = self.meaning()
-    if m != yaml_values.TRUE and m != yaml_values.FALSE {
+    if m != values.TRUE and m != values.FALSE {
       return none
     }
-    m == yaml_values.TRUE
+    m == values.TRUE
   }
 
   // What a `!!binary` text holds: base64, over any number of lines.
@@ -589,7 +589,7 @@ type Node {
 
   // The node and all it holds as a `jsonvalue.Value`.
   fn value(self) -> jsonvalue.Value! {
-    self.id == 0 ? jsonvalue.Null : yaml_values.value(self.tree, self.id, rules(self.options))
+    self.id == 0 ? jsonvalue.Null : values.value(self.tree, self.id, rules(self.options))
   }
 
   // The node as your own type: `let db: Database = doc.at("database").decode()`.
@@ -601,15 +601,15 @@ type Node {
 
   // How many items a list has, or keys a mapping has; 0 for the others.
   fn len(self) -> Int {
-    let n = yaml_edit.count(self.tree, self.real())
-    self.tree.kind(self.real()) == yaml_parse.MAPPING ? n / 2 : n
+    let n = edit.count(self.tree, self.real())
+    self.tree.kind(self.real()) == parse.MAPPING ? n / 2 : n
   }
 
   // What is at a path below this node.
   fn at(self, path: String) -> Node {
     var n = self
-    for step in yaml_edit.steps(path) catch[yaml_edit.Index(self.len())] {
-      let next = yaml_edit.place(self.tree, n.id, step, self.options.merge)
+    for step in edit.steps(path) catch[edit.Index(self.len())] {
+      let next = edit.place(self.tree, n.id, step, self.options.merge)
       n.parent = next.map
       n.id = next.id
     }
@@ -620,7 +620,7 @@ type Node {
   fn items(self) -> List[Node] {
     var out: List[Node] = []
     let list = self.real()
-    if self.tree.kind(list) == yaml_parse.SEQUENCE {
+    if self.tree.kind(list) == parse.SEQUENCE {
       var c = self.tree.child(list)
       while c != 0 {
         out.push(Node(self.tree, c, list, self.options))
@@ -635,7 +635,7 @@ type Node {
   fn pairs(self) -> List[Pair] {
     var out: List[Pair] = []
     let map = self.real()
-    if self.tree.kind(map) == yaml_parse.MAPPING {
+    if self.tree.kind(map) == parse.MAPPING {
       var k = self.tree.child(map)
       while k != 0 {
         let v = self.tree.next(k)
@@ -650,11 +650,11 @@ type Node {
 
   // The line and the column it starts at, from 1.
   fn line(self) -> Int {
-    yaml_parse.line_of(self.tree.s, self.tree.start(self.id))
+    parse.line_of(self.tree.s, self.tree.start(self.id))
   }
 
   fn column(self) -> Int {
-    yaml_parse.column_of(self.tree.s, self.tree.start(self.id))
+    parse.column_of(self.tree.s, self.tree.start(self.id))
   }
 
   // Its YAML, as it is in the text.
@@ -667,20 +667,20 @@ type Node {
   fn style(self) -> String {
     let kind = self.tree.kind(self.id)
     let style = self.tree.style(self.id)
-    if kind == yaml_parse.ALIAS {
+    if kind == parse.ALIAS {
       return "alias"
     }
-    if kind == yaml_parse.SCALAR {
+    if kind == parse.SCALAR {
       return ["plain", "single", "double", "literal", "folded"][style]
     }
-    style == yaml_parse.BLOCK ? "block" : "flow"
+    style == parse.BLOCK ? "block" : "flow"
   }
 
   // Its tag, "!!int" or "!Ref"; the one its value has when none is written.
   fn tag(self) -> String {
     let tag = self.tree.tag(self.real())
-    if tag.starts_with(yaml_values.CORE) {
-      return "!!" + tag.slice(yaml_values.CORE.len(), tag.len())
+    if tag.starts_with(values.CORE) {
+      return "!!" + tag.slice(values.CORE.len(), tag.len())
     }
     if tag != "" {
       return tag
@@ -689,7 +689,7 @@ type Node {
       "mapping" -> "!!map"
       "list" -> "!!seq"
       "text" -> "!!str"
-      "number" -> self.meaning() < yaml_values.INFINITE and yaml_values.is_whole(self.tree.text(self.real())) ? "!!int" : "!!float"
+      "number" -> self.meaning() < values.INFINITE and values.is_whole(self.tree.text(self.real())) ? "!!int" : "!!float"
       "bool" -> "!!bool"
       _ -> "!!null"
     }
@@ -707,12 +707,12 @@ type Node {
 
   // The comment at the end of its line, without the `#`; "" for none.
   fn comment(self) -> String {
-    self.id == 0 ? "" : yaml_edit.beside(self.tree, self.id, self.parent)
+    self.id == 0 ? "" : edit.beside(self.tree, self.id, self.parent)
   }
 
   // The comment on the lines right above it, "" for none.
   fn comment_above(self) -> String {
-    self.id == 0 ? "" : yaml_edit.above(self.tree, self.id, self.parent)
+    self.id == 0 ? "" : edit.above(self.tree, self.id, self.parent)
   }
 
   // ---- inside
@@ -722,20 +722,20 @@ type Node {
   }
 
   private fn is_scalar(self) -> Bool {
-    self.tree.kind(self.real()) == yaml_parse.SCALAR
+    self.tree.kind(self.real()) == parse.SCALAR
   }
 
   // What a single value is; MISFIT for the others.
   private fn meaning(self) -> Int {
-    self.is_scalar() ? yaml_values.meaning(self.tree, self.real(), self.options.yaml_1_1) : yaml_values.MISFIT
+    self.is_scalar() ? values.meaning(self.tree, self.real(), self.options.yaml_1_1) : values.MISFIT
   }
 
   private fn number(self) -> jsonvalue.Value? {
     let m = self.meaning()
-    if m != yaml_values.NUMBER and m != yaml_values.ODD_NUMBER {
+    if m != values.NUMBER and m != values.ODD_NUMBER {
       return none
     }
-    jsonvalue.Number(yaml_values.number_text(self.tree.text(self.real()), self.options.yaml_1_1))
+    jsonvalue.Number(values.number_text(self.tree.text(self.real()), self.options.yaml_1_1))
   }
 }
 
@@ -799,7 +799,7 @@ private fn wide(data: Bytes, size: Int, big_end: Bool) -> String! {
       code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
     }
     high = 0
-    out.append(yaml_parse.char(broken ? 63 : code).to_bytes())
+    out.append(parse.char(broken ? 63 : code).to_bytes())
   }
   if broken or high > 0 {
     return Invalid("the file isn't text in UTF-8, UTF-16 or UTF-32")

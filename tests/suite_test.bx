@@ -7,8 +7,8 @@
 import fs
 import json
 import jsonvalue
-import yaml_parse
-import yaml_values
+import reading.parse
+import reading.values
 
 type Case {
   id: String
@@ -24,14 +24,14 @@ private fn cases() -> List[Case]! {
   all ?? []
 }
 
-private fn tree_of(text: String) -> yaml_parse.Tree! {
-  yaml_parse.read(text.replace("\r\n", "\n").replace("\r", "\n"), yaml_parse.Limits(0, 100))
+private fn tree_of(text: String) -> parse.Tree! {
+  parse.read(text.replace("\r\n", "\n").replace("\r", "\n"), parse.Limits(0, 100))
 }
 
 // ================================================================ events
 
 // A tree in the suite's own notation, one event per line.
-private fn events(t: yaml_parse.Tree) -> String {
+private fn events(t: parse.Tree) -> String {
   var out = ["+STR"]
   for i in 0..t.roots.len() {
     let mark = t.marks[i]
@@ -43,7 +43,7 @@ private fn events(t: yaml_parse.Tree) -> String {
   out.join("\n") + "\n"
 }
 
-private fn node_events(t: yaml_parse.Tree, id: Int) -> String {
+private fn node_events(t: parse.Tree, id: Int) -> String {
   var props = ""
   if t.anchor(id) != "" {
     props = " &{t.anchor(id)}"
@@ -52,17 +52,17 @@ private fn node_events(t: yaml_parse.Tree, id: Int) -> String {
     props += " <{t.tag(id)}>"
   }
   let kind = t.kind(id)
-  if kind == yaml_parse.ALIAS {
+  if kind == parse.ALIAS {
     return "=ALI {t.s.slice(t.start(id), t.end(id))}"
   }
-  if kind == yaml_parse.SCALAR {
+  if kind == parse.SCALAR {
     let sign = [":", "'", "\"", "|", ">"][t.style(id)]
     return "=VAL{props} {sign}{escaped(t.text(id))}"
   }
 
-  let is_map = kind == yaml_parse.MAPPING
+  let is_map = kind == parse.MAPPING
   let name = is_map ? "MAP" : "SEQ"
-  let flow = t.style(id) == yaml_parse.BLOCK ? "" : is_map ? " \{\}" : " []"
+  let flow = t.style(id) == parse.BLOCK ? "" : is_map ? " \{\}" : " []"
   var out = ["+{name}{flow}{props}"]
   var c = t.child(id)
   while c != 0 {
@@ -116,7 +116,7 @@ fn test_refused() -> ! {
 
 // The cases with JSON: one value per document.
 fn test_json() -> ! {
-  let rules = yaml_values.Rules(true, false, "error", "error", 1_000_000, 100)
+  let rules = values.Rules(true, false, "error", "error", 1_000_000, 100)
   var wrong: List[String] = []
   var count = 0
   for c in cases() {
@@ -126,15 +126,15 @@ fn test_json() -> ! {
     }
     count += 1
     let t = tree_of(c.yaml)
-    let values = json_values(wanted)
-    var same = t.roots.len() == values.len()
+    let docs = json_values(wanted)
+    var same = t.roots.len() == docs.len()
     var got: List[String] = []
     for i in 0..t.roots.len() {
       // Read both ways: as JSON text and as a tree.
-      let text = yaml_values.json(t, t.roots[i], rules, false).text
-      let built = yaml_values.value(t, t.roots[i], rules)
+      let text = values.json(t, t.roots[i], rules, false).text
+      let built = values.value(t, t.roots[i], rules)
       got.push(text)
-      same = same and built.equals(values[i]) and jsonvalue.parse(text).equals(built)
+      same = same and built.equals(docs[i]) and jsonvalue.parse(text).equals(built)
     }
     if not same {
       wrong.push("{c.id} {c.name}\n{c.yaml}\n--- wanted\n{wanted}\n--- got\n{got.join("\n")}")

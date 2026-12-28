@@ -1,5 +1,5 @@
 /*
-  yaml_values.bx: what a YAML tree means, as JSON text or as a
+  reading/values.bx: what a YAML tree means, as JSON text or as a
   `jsonvalue.Value`. An inner part of the yaml package: use `import yaml`.
 
   Contents:
@@ -13,7 +13,7 @@
 */
 
 import jsonvalue
-import yaml_parse.{Tree}
+import reading.parse.{Tree}
 
 // ================================================================ the rules
 
@@ -53,9 +53,9 @@ let CORE = "tag:yaml.org,2002:"
 
 // What a scalar node is, with its tag if it has one.
 fn meaning(t: Tree, id: Int, old: Bool) -> Int {
-  let tag = t.nodes[id + yaml_parse.PROPS] == 0 ? "" : t.tag(id)
+  let tag = t.nodes[id + parse.PROPS] == 0 ? "" : t.tag(id)
   if tag == "" {
-    if t.style(id) != yaml_parse.PLAIN or t.nodes[id + yaml_parse.TEXT] != 0 {
+    if t.style(id) != parse.PLAIN or t.nodes[id + parse.TEXT] != 0 {
       return TEXT
     }
     return plain_meaning(t.s, t.start(id), t.end(id), old)
@@ -205,7 +205,7 @@ private fn old_number(s: String, from: Int, to: Int, old: Bool) -> Int {
 
 private fn all_digits(s: String, from: Int, to: Int, base: Int) -> Bool {
   for i in from..to {
-    let d = yaml_parse.hex_digit(s.byte(i))
+    let d = parse.hex_digit(s.byte(i))
     if d < 0 or d >= base {
       return false
     }
@@ -267,7 +267,7 @@ private fn in_base_ten(digits: String, base: Int) -> String {
   // Groups of nine decimal digits, the smallest first.
   var groups = [0]
   for i in 0..digits.len() {
-    var carry = yaml_parse.hex_digit(digits.byte(i))
+    var carry = parse.hex_digit(digits.byte(i))
     for k in 0..groups.len() {
       let v = groups[k] * base + carry
       groups[k] = v % 1_000_000_000
@@ -400,7 +400,7 @@ fn entries(t: Tree, id: Int, rules: Rules) -> Entries! {
       e.vals[at] = v
     } else if rules.duplicates != "first" {
       let first = first_key(t, id, name, rules)
-      t.fail(t.whole_start(k), "the key `{name}` is already in this mapping, on line {yaml_parse.line_of(t.s, t.start(first))}: remove one of them")?
+      t.fail(t.whole_start(k), "the key `{name}` is already in this mapping, on line {parse.line_of(t.s, t.start(first))}: remove one of them")?
     }
     k = t.next(v)
   }
@@ -426,7 +426,7 @@ private fn first_key(t: Tree, id: Int, name: String, rules: Rules) -> Int! {
 
 // Whether a key is `<<`, without quotes.
 fn is_merge(t: Tree, k: Int) -> Bool {
-  if t.kind(k) != yaml_parse.SCALAR or t.end(k) - t.start(k) != 2 or t.style(k) != yaml_parse.PLAIN {
+  if t.kind(k) != parse.SCALAR or t.end(k) - t.start(k) != 2 or t.style(k) != parse.PLAIN {
     return false
   }
   let tag = t.tag(k)
@@ -436,16 +436,16 @@ fn is_merge(t: Tree, k: Int) -> Bool {
 // The mappings that a `<<` brings.
 fn merge_sources(t: Tree, v: Int) -> List[Int]! {
   let real = t.real(v)
-  if t.kind(real) == yaml_parse.MAPPING {
+  if t.kind(real) == parse.MAPPING {
     return [real]
   }
   var out: List[Int] = []
-  var item = t.kind(real) == yaml_parse.SEQUENCE ? t.child(real) : 0
-  if item == 0 and t.kind(real) != yaml_parse.SEQUENCE {
+  var item = t.kind(real) == parse.SEQUENCE ? t.child(real) : 0
+  if item == 0 and t.kind(real) != parse.SEQUENCE {
     t.fail(t.whole_start(v), "`<<` brings the keys of a mapping: write `<<: *name`, or `\"<<\"` in quotes for a key of that name")?
   }
   while item != 0 {
-    if t.kind(t.real(item)) != yaml_parse.MAPPING {
+    if t.kind(t.real(item)) != parse.MAPPING {
       t.fail(t.whole_start(item), "`<<` takes mappings only, and this isn't one")?
     }
     out.push(t.real(item))
@@ -457,7 +457,7 @@ fn merge_sources(t: Tree, v: Int) -> List[Int]! {
 // A key as text: JSON has no other keys. `1: a` has the key "1".
 fn key_name(t: Tree, k: Int, rules: Rules) -> String! {
   let real = t.real(k)
-  if t.kind(real) != yaml_parse.SCALAR {
+  if t.kind(real) != parse.SCALAR {
     t.fail(t.whole_start(k), "a list or a mapping can't be a key here: use a text, or read the file with `yaml.open`, whose `pairs()` gives any key")?
   }
   let name = t.text(real)
@@ -491,12 +491,12 @@ private type Measure {
       self.depth = self.level
       return
     }
-    if kind == yaml_parse.SCALAR {
+    if kind == parse.SCALAR {
       self.size = self.t.end(id) - self.t.start(id) + 8
       self.depth = 0
       return
     }
-    if kind == yaml_parse.ALIAS {
+    if kind == parse.ALIAS {
       let target = self.t.child(id)
       if not self.sizes.has(target) {
         self.level += 1
@@ -560,13 +560,13 @@ fn value(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
 
 private fn build(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
   let kind = t.kind(id)
-  if kind == yaml_parse.SCALAR {
+  if kind == parse.SCALAR {
     return scalar(t, id, rules)
   }
-  if kind == yaml_parse.ALIAS {
+  if kind == parse.ALIAS {
     return build(t, t.child(id), rules)
   }
-  if kind == yaml_parse.SEQUENCE {
+  if kind == parse.SEQUENCE {
     var items: List[jsonvalue.Value] = []
     var c = t.child(id)
     while c != 0 {
@@ -611,8 +611,8 @@ private fn not_finite(t: Tree, id: Int, rules: Rules) -> jsonvalue.Value! {
     "null" -> jsonvalue.Null
     "text" -> jsonvalue.Str(t.text(id))
     _ -> {
-      let line = yaml_parse.line_of(t.s, t.start(id))
-      let column = yaml_parse.column_of(t.s, t.start(id))
+      let line = parse.line_of(t.s, t.start(id))
+      let column = parse.column_of(t.s, t.start(id))
       let why = "`{t.text(id)}` can't be read here, as JSON has no such number: put it in quotes, or read it with `yaml.open`, whose `float()` gives it (the setting is non_finite)"
       Invalid("line {line}, column {column}: {why}", {"line": "{line}", "column": "{column}"})
     }
@@ -644,9 +644,9 @@ type JsonWriter {
       self.spots.push(0)
     }
     let kind = self.t.kind(id)
-    if kind == yaml_parse.SCALAR {
+    if kind == parse.SCALAR {
       self.scalar(id)
-    } else if kind == yaml_parse.SEQUENCE {
+    } else if kind == parse.SEQUENCE {
       self.out.push(91)
       var c = self.t.child(id)
       while c != 0 {
@@ -687,7 +687,7 @@ type JsonWriter {
     let m = meaning(self.t, id, self.rules.old)
     if m == TEXT {
       self.quoted(self.t.text(id))
-    } else if m == NUMBER and self.t.style(id) == yaml_parse.PLAIN {
+    } else if m == NUMBER and self.t.style(id) == parse.PLAIN {
       for i in self.t.start(id)..self.t.end(id) {
         self.out.push(self.t.s.byte(i))
       }

@@ -5,7 +5,7 @@
 import json
 import jsonvalue
 import yaml
-import yaml_parse
+import reading.parse
 
 type Shop {
   name: String
@@ -146,10 +146,10 @@ fn test_the_kind_of_quotes() -> ! {
 fn test_escapes() -> ! {
   var s = ""
   for code in [0, 7, 9, 10, 13, 27, 34, 92, 127, 0x85, 0xA0, 0x2028, 0x2029, 0xFEFF, 0x1F600] {
-    s += yaml_parse.char(code)
+    s += parse.char(code)
   }
-  assert_eq(plain(json.encode(s)), "\"\\0\\x07\\t\\n\\r\\x1B\\\"\\\\\\x7F\\u0085{yaml_parse.char(0xA0)}\\u2028\\u2029\\uFEFF😀\"\n")
-  assert_eq(plain(json.encode("a{yaml_parse.char(0xA0)}b €")), "\"a{yaml_parse.char(0xA0)}b €\"\n")
+  assert_eq(plain(json.encode(s)), "\"\\0\\x07\\t\\n\\r\\x1B\\\"\\\\\\x7F\\u0085{parse.char(0xA0)}\\u2028\\u2029\\uFEFF😀\"\n")
+  assert_eq(plain(json.encode("a{parse.char(0xA0)}b €")), "\"a{parse.char(0xA0)}b €\"\n")
 }
 
 // ================================================================ keys and texts of several lines

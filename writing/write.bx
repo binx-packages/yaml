@@ -1,5 +1,5 @@
 /*
-  yaml_write.bx: a `jsonvalue.Value` as YAML text. An inner part of the
+  writing/write.bx: a `jsonvalue.Value` as YAML text. An inner part of the
   yaml package: use `import yaml`.
 
   Contents:
@@ -10,8 +10,8 @@
 */
 
 import jsonvalue
-import yaml_parse
-import yaml_values
+import reading.parse
+import reading.values
 
 // ================================================================ the style
 
@@ -282,7 +282,7 @@ fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
   let next = n > 1 ? s.byte(1) : 32
   if c == 45 or c == 63 or c == 58 {
     // `-`, `?` and `:` start a text only with something right after them.
-    if yaml_parse.is_space(next) or s.starts_with("---") {
+    if parse.is_space(next) or s.starts_with("---") {
       return false
     }
   } else if starts_special(c) or s.starts_with("...") {
@@ -302,7 +302,7 @@ fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
       return false
     }
     // In brackets, other readers stop at a `:` or a `?` inside a text.
-    if in_flow and (yaml_parse.is_flow(b) or b == 58 or b == 63) {
+    if in_flow and (parse.is_flow(b) or b == 58 or b == 63) {
       return false
     }
     if b == 58 and s.byte(i + 1) == 32 or b == 35 and i > 0 and s.byte(i - 1) == 32 {
@@ -313,7 +313,7 @@ fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
       return false
     }
   }
-  if yaml_values.plain_meaning(s, 0, n, old_readers) != yaml_values.TEXT {
+  if values.plain_meaning(s, 0, n, old_readers) != values.TEXT {
     return false
   }
   not old_readers or not is_old(s)
@@ -321,7 +321,7 @@ fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
 
 // A character no plain text starts with, or a space.
 private fn starts_special(c: Int) -> Bool {
-  c == 32 or c == 33 or c == 34 or c == 35 or c == 37 or c == 38 or c == 39 or c == 42 or c == 62 or c == 64 or c == 96 or c == 124 or yaml_parse.is_flow(c)
+  c == 32 or c == 33 or c == 34 or c == 35 or c == 37 or c == 38 or c == 39 or c == 42 or c == 62 or c == 64 or c == 96 or c == 124 or parse.is_flow(c)
 }
 
 // What only YAML 1.1 takes for something else, besides its numbers and

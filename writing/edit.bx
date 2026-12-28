@@ -1,5 +1,5 @@
 /*
-  yaml_edit.bx: changes to one part of a YAML text that leave the rest
+  writing/edit.bx: changes to one part of a YAML text that leave the rest
   byte for byte. An inner part of the yaml package: use `import yaml`.
 
   Every node knows where it is in the text, so each function here cuts out
@@ -17,9 +17,9 @@
 */
 
 import jsonvalue
-import yaml_parse.{Tree}
-import yaml_values
-import yaml_write.{Style}
+import reading.parse.{Tree}
+import reading.values
+import writing.write.{Style}
 
 // ================================================================ paths
 
@@ -104,7 +104,7 @@ private fn own(t: Tree, map: Int, name: String) -> Int {
   var k = t.child(map)
   while k != 0 {
     let real = t.real(k)
-    if t.kind(real) == yaml_parse.SCALAR and t.text(real) == name {
+    if t.kind(real) == parse.SCALAR and t.text(real) == name {
       return t.next(k)
     }
     k = t.next(t.next(k))
@@ -163,8 +163,8 @@ private fn member(t: Tree, map: Int, name: String, merge: Bool) -> Place {
     var brought: List[Int] = []
     var k = t.child(here)
     while k != 0 {
-      if yaml_values.is_merge(t, k) {
-        let sources = yaml_values.merge_sources(t, t.next(k)) catch[]
+      if values.is_merge(t, k) {
+        let sources = values.merge_sources(t, t.next(k)) catch[]
         for source in sources {
           brought.push(source)
         }
@@ -189,15 +189,15 @@ fn place(t: Tree, id: Int, step: Step, merge: Bool) -> Place {
   let kind = t.kind(real)
   match step {
     Key(name) -> {
-      if kind == yaml_parse.MAPPING {
+      if kind == parse.MAPPING {
         return member(t, real, name, merge)
       }
       match name.to_int() {
-        some(i) -> Place(kind == yaml_parse.SEQUENCE ? item(t, real, i) : 0, real)
+        some(i) -> Place(kind == parse.SEQUENCE ? item(t, real, i) : 0, real)
         none -> Place()
       }
     }
-    Index(i) -> Place(kind == yaml_parse.SEQUENCE ? item(t, real, i) : 0, real)
+    Index(i) -> Place(kind == parse.SEQUENCE ? item(t, real, i) : 0, real)
   }
 }
 
@@ -218,9 +218,9 @@ private fn walk(t: Tree, root: Int, path: List[Step], text: String) -> Spot! {
   var id = root
   var parent = 0
   for i in 0..path.len() {
-    if t.kind(id) == yaml_parse.ALIAS {
+    if t.kind(id) == parse.ALIAS {
       let name = t.s.slice(t.start(id), t.end(id))
-      return Invalid("`{text}` goes through the alias `{name}` (line {yaml_parse.line_of(t.s, t.start(id))}): change it where `&{name.slice(1, name.len())}` is, or set the alias itself")
+      return Invalid("`{text}` goes through the alias `{name}` (line {parse.line_of(t.s, t.start(id))}): change it where `&{name.slice(1, name.len())}` is, or set the alias itself")
     }
     let next = below(t, id, path[i], false)
     if next == 0 {
@@ -280,11 +280,11 @@ private fn column(t: Tree, id: Int) -> Int {
 
 // Whether only blanks come before `at` on its row.
 private fn starts_row(s: String, at: Int) -> Bool {
-  yaml_parse.past_blanks(s, at, row_start(s, at)) == at
+  parse.past_blanks(s, at, row_start(s, at)) == at
 }
 
 private fn is_flow(t: Tree, id: Int) -> Bool {
-  id != 0 and t.style(id) != yaml_parse.BLOCK
+  id != 0 and t.style(id) != parse.BLOCK
 }
 
 private fn cut(s: String, from: Int, to: Int, with: String) -> String {
@@ -296,18 +296,18 @@ fn style_of(t: Tree, base: Style) -> Style {
   var o = base
   var steps_seen = false
   var lists_seen = false
-  var id = yaml_parse.WIDTH
+  var id = parse.WIDTH
   while id < t.nodes.len() and not (steps_seen and lists_seen) {
-    if t.kind(id) == yaml_parse.MAPPING and t.style(id) == yaml_parse.BLOCK {
+    if t.kind(id) == parse.MAPPING and t.style(id) == parse.BLOCK {
       let col = column(t, id)
       var k = t.child(id)
       while k != 0 {
         let v = t.next(k)
-        if t.kind(v) == yaml_parse.MAPPING and t.style(v) == yaml_parse.BLOCK and not steps_seen {
+        if t.kind(v) == parse.MAPPING and t.style(v) == parse.BLOCK and not steps_seen {
           o.indent = clamped(column(t, v) - col)
           steps_seen = true
         }
-        if t.kind(v) == yaml_parse.SEQUENCE and t.style(v) == yaml_parse.BLOCK and not lists_seen {
+        if t.kind(v) == parse.SEQUENCE and t.style(v) == parse.BLOCK and not lists_seen {
           let more = column(t, v) - col
           o.indent_lists = more > 0
           if more > 0 and not steps_seen {
@@ -318,7 +318,7 @@ fn style_of(t: Tree, base: Style) -> Style {
         k = t.next(v)
       }
     }
-    id += yaml_parse.WIDTH
+    id += parse.WIDTH
   }
   o
 }
@@ -347,13 +347,13 @@ private fn reads_back(t: Tree, root: Int, text: String, path: List[Step], v: jso
   if not base.blocks or not v.encode().contains("\\n") {
     return true
   }
-  let again = yaml_parse.read(text, yaml_parse.Limits(0, 1_000_000))
+  let again = parse.read(text, parse.Limits(0, 1_000_000))
   var id = root_like(t, root, again)
   for step in path {
     id = below(again, id, step, false)
   }
-  let rules = yaml_values.Rules(true, false, "last", "text", 0, 1_000_000)
-  yaml_values.value(again, id, rules).equals(v)
+  let rules = values.Rules(true, false, "last", "text", 0, 1_000_000)
+  values.value(again, id, rules).equals(v)
 }
 
 private fn in_quotes(base: Style) -> Style {
@@ -367,7 +367,7 @@ private fn set_now(t: Tree, root: Int, path: String, v: jsonvalue.Value, base: S
   let all = steps(path)
   if root == 0 {
     let before = t.s == "" or t.s.ends_with("\n") ? t.s : t.s + "\n"
-    return before + yaml_write.document(nested(all, 0, v, path)?, o)
+    return before + write.document(nested(all, 0, v, path)?, o)
   }
 
   let spot = walk(t, root, all, path)
@@ -376,21 +376,21 @@ private fn set_now(t: Tree, root: Int, path: String, v: jsonvalue.Value, base: S
     if tag == "" or keeps_tag(tag, v) {
       return replace(t, spot, v, o)
     }
-    let again = yaml_parse.read(without_tag(t, spot.id), yaml_parse.Limits(0, 1_000_000))
+    let again = parse.read(without_tag(t, spot.id), parse.Limits(0, 1_000_000))
     return set_now(again, root_like(t, root, again), path, v, base)
   }
   let kind = t.kind(spot.id)
-  if kind == yaml_parse.MAPPING {
+  if kind == parse.MAPPING {
     match all[spot.taken] {
       Key(name) -> return add_key(t, spot.id, name, nested(all, spot.taken + 1, v, path)?, o)
       Index(_) -> {}
     }
   }
-  if kind == yaml_parse.SCALAR and yaml_values.meaning(t, spot.id, false) == yaml_values.NULL {
+  if kind == parse.SCALAR and values.meaning(t, spot.id, false) == values.NULL {
     return replace(t, spot, nested(all, spot.taken, v, path)?, o)
   }
-  let what = kind == yaml_parse.SEQUENCE ? "a list of {count(t, spot.id)}: use `push` to add to it" : kind == yaml_parse.MAPPING ? "a mapping: name a key" : "`{t.text(spot.id)}`: set that first"
-  NotFound("there is no `{path}`: what is on line {yaml_parse.line_of(t.s, t.start(spot.id))} is {what}")
+  let what = kind == parse.SEQUENCE ? "a list of {count(t, spot.id)}: use `push` to add to it" : kind == parse.MAPPING ? "a mapping: name a key" : "`{t.text(spot.id)}`: set that first"
+  NotFound("there is no `{path}`: what is on line {parse.line_of(t.s, t.start(spot.id))} is {what}")
 }
 
 // `v` inside the mappings that the steps from `from` name.
@@ -409,8 +409,8 @@ private fn nested(all: List[Step], from: Int, v: jsonvalue.Value, path: String) 
 
 // Whether a tag still says the truth about a new value.
 private fn keeps_tag(tag: String, v: jsonvalue.Value) -> Bool {
-  if tag.starts_with(yaml_values.CORE) {
-    return tag == yaml_values.CORE + "str" and v.is_string()
+  if tag.starts_with(values.CORE) {
+    return tag == values.CORE + "str" and v.is_string()
   }
   v.is_string() or v.is_array() or v.is_object()
 }
@@ -435,11 +435,11 @@ private fn props_end(s: String, from: Int) -> Int {
   while i < s.len() and (s.byte(i) == 38 or s.byte(i) == 33) {
     // `!<...>` may hold a `,`; elsewhere it ends the name.
     let whole = i + 1 < s.len() and s.byte(i + 1) == 60
-    while i < s.len() and not yaml_parse.is_space(s.byte(i)) and (whole or not yaml_parse.is_flow(s.byte(i))) {
+    while i < s.len() and not parse.is_space(s.byte(i)) and (whole or not parse.is_flow(s.byte(i))) {
       i += 1
     }
     end = i
-    i = yaml_parse.past_blanks(s, s.len(), i)
+    i = parse.past_blanks(s, s.len(), i)
   }
   end
 }
@@ -450,21 +450,21 @@ private fn replace(t: Tree, spot: Spot, v: jsonvalue.Value, base: Style) -> Stri
   // Quotes stay as they were.
   var o = base
   let style = t.style(id)
-  if t.kind(id) == yaml_parse.SCALAR and (style == yaml_parse.SINGLE or style == yaml_parse.DOUBLE) and v.is_string() {
+  if t.kind(id) == parse.SCALAR and (style == parse.SINGLE or style == parse.DOUBLE) and v.is_string() {
     o.quote_all = true
-    o.quote = style == yaml_parse.SINGLE ? "single" : "double"
+    o.quote = style == parse.SINGLE ? "single" : "double"
     o.blocks = false
   }
 
   let from = t.start(id)
   let to = t.end(id)
-  if spot.parent != 0 and t.kind(spot.parent) == yaml_parse.MAPPING and not has_colon(t, id) {
+  if spot.parent != 0 and t.kind(spot.parent) == parse.MAPPING and not has_colon(t, id) {
     // A key alone, `{a, b}` or `? a`, gets its `:` first.
     let at = is_flow(t, spot.parent) ? from : row_end(s, from)
     let key = key_of(t, spot.parent, id)
-    let named = t.kind(key) == yaml_parse.SCALAR and t.end(key) > t.start(key)
+    let named = t.kind(key) == parse.SCALAR and t.end(key) > t.start(key)
     let colon = is_flow(t, spot.parent) ? (named ? ":" : " :") : "\n" + " ".repeat(column(t, spot.parent)) + ":"
-    let again = yaml_parse.read(cut(s, at, at, colon), yaml_parse.Limits(0, 1_000_000))
+    let again = parse.read(cut(s, at, at, colon), parse.Limits(0, 1_000_000))
     return replace(again, spot, v, base)
   }
   if is_flow(t, spot.parent) {
@@ -472,10 +472,10 @@ private fn replace(t: Tree, spot: Spot, v: jsonvalue.Value, base: Style) -> Stri
     let stuck = s.byte(from - 1) == 58 and s.byte(from - 2) != 34 and s.byte(from - 2) != 39
     let tagged = t.whole_start(id) != from and not starts_row(s, from)
     let glue = (stuck or from == to or tagged) and s.byte(from - 1) != 32 ? " " : ""
-    return cut(s, from, to, glue + yaml_write.flow(v, o))
+    return cut(s, from, to, glue + write.flow(v, o))
   }
   if spot.parent == 0 {
-    let written = yaml_write.document(v, o)
+    let written = write.document(v, o)
     let text = written.slice(0, written.len() - 1)
     // `--- 5` has its value on the row of the `---`, where no key can be.
     let glue = starts_row(s, from) ? "" : text.contains("\n") or not is_scalar(v) ? "\n" : s.byte(from - 1) == 32 ? "" : " "
@@ -485,14 +485,14 @@ private fn replace(t: Tree, spot: Spot, v: jsonvalue.Value, base: Style) -> Stri
   // The new value: what goes on the row of the `-` or the key, and the rows
   // below it.
   let col = column(t, spot.parent)
-  let is_item = t.kind(spot.parent) == yaml_parse.SEQUENCE
-  var w = yaml_write.Writer(o)
+  let is_item = t.kind(spot.parent) == parse.SEQUENCE
+  var w = write.Writer(o)
   w.after(v, col, is_item)
   var text = w.text()
   if is_item and not is_scalar(v) and text.starts_with(" - ") or is_item and v.is_object() {
     // After an anchor, or below its `-`, a list or a mapping has its own rows.
     if t.whole_start(id) != from or starts_row(s, from) {
-      text = "\n" + indented(yaml_write.document(v, o), col + 2)
+      text = "\n" + indented(write.document(v, o), col + 2)
     }
   }
   let first = row_end(text, 0)
@@ -504,7 +504,7 @@ private fn replace(t: Tree, spot: Spot, v: jsonvalue.Value, base: Style) -> Stri
   var start = from
   var end = to
   var rows = -1
-  if t.kind(id) == yaml_parse.SCALAR and (style == yaml_parse.LITERAL or style == yaml_parse.FOLDED) {
+  if t.kind(id) == parse.SCALAR and (style == parse.LITERAL or style == parse.FOLDED) {
     end = header_end(s, from)
     rows = next_row(s, to)
   } else if is_below(t, id) {
@@ -542,7 +542,7 @@ private fn is_scalar(v: jsonvalue.Value) -> Bool {
 // The end of `|-`, before a comment.
 private fn header_end(s: String, from: Int) -> Int {
   var i = from
-  while i < s.len() and not yaml_parse.is_space(s.byte(i)) {
+  while i < s.len() and not parse.is_space(s.byte(i)) {
     i += 1
   }
   i
@@ -551,7 +551,7 @@ private fn header_end(s: String, from: Int) -> Int {
 // Whether a list or a mapping starts on a row below its key or `-`.
 private fn is_below(t: Tree, id: Int) -> Bool {
   let kind = t.kind(id)
-  (kind == yaml_parse.SEQUENCE or kind == yaml_parse.MAPPING) and t.style(id) == yaml_parse.BLOCK and row_end(t.s, t.entry(id)) < t.start(id)
+  (kind == parse.SEQUENCE or kind == parse.MAPPING) and t.style(id) == parse.BLOCK and row_end(t.s, t.entry(id)) < t.start(id)
 }
 
 // Where a value may start on the row of its `-` or `:`, after its anchor.
@@ -574,7 +574,7 @@ private fn without_blanks(s: String) -> String {
   place first, then the YAML takes the plain text's.
 */
 fn set_yaml(t: Tree, root: Int, path: String, yaml: String, base: Style) -> String! {
-  let marked = yaml_parse.read(set(t, root, path, jsonvalue.string("placeholder"), base), yaml_parse.Limits(0, 1_000_000))
+  let marked = parse.read(set(t, root, path, jsonvalue.string("placeholder"), base), parse.Limits(0, 1_000_000))
   let spot = walk(marked, root == 0 ? marked.roots[0] : root_like(t, root, marked), steps(path), path)
   let from = marked.whole_start(spot.id)
   let to = marked.end(spot.id)
@@ -589,7 +589,7 @@ fn set_yaml(t: Tree, root: Int, path: String, yaml: String, base: Style) -> Stri
   // `|` stays on the key's row; a list or a mapping goes below it.
   let col = column(marked, spot.parent)
   let is_block = rows[0].starts_with("|") or rows[0].starts_with(">")
-  let is_item = spot.parent != 0 and marked.kind(spot.parent) == yaml_parse.SEQUENCE
+  let is_item = spot.parent != 0 and marked.kind(spot.parent) == parse.SEQUENCE
   let more = col < 0 ? 0 : is_block ? col : is_item ? col + 2 : col + style_of(t, base).indent
   let below = indented(rows.slice(is_block or is_item or col < 0 ? 1 : 0, rows.len()).join("\n") + "\n", more)
   let head = is_block or is_item or col < 0 ? rows[0] : ""
@@ -609,12 +609,12 @@ private fn add_key(t: Tree, map: Int, name: String, v: jsonvalue.Value, o: Style
   if is_flow(t, map) {
     var k = o
     let first = t.child(map)
-    if first != 0 and t.style(first) == yaml_parse.DOUBLE and t.kind(first) == yaml_parse.SCALAR {
+    if first != 0 and t.style(first) == parse.DOUBLE and t.kind(first) == parse.SCALAR {
       k.quote_all = true
       k.quote = "double"
     }
-    let pair = "{yaml_write.key_text(name, k, true)}: {yaml_write.flow(v, k)}"
-    if t.style(map) == yaml_parse.PAIR {
+    let pair = "{write.key_text(name, k, true)}: {write.flow(v, k)}"
+    if t.style(map) == parse.PAIR {
       // `[a: 1]` takes a second key as `[{a: 1, b: 2}]`.
       return cut(cut(t.s, t.end(map), t.end(map), ", {pair}\}"), t.start(map), t.start(map), "\{")
     }
@@ -622,7 +622,7 @@ private fn add_key(t: Tree, map: Int, name: String, v: jsonvalue.Value, o: Style
   }
   let col = column(t, map)
   let one = jsonvalue.empty_object().with(name, v)
-  add_rows(t, map, indented(yaml_write.document(one, o), col))
+  add_rows(t, map, indented(write.document(one, o), col))
 }
 
 // Rows moved `col` columns to the right; empty ones stay empty.
@@ -655,7 +655,7 @@ private fn add_flow(t: Tree, id: Int, text: String) -> String {
   var entry = t.entry(last)
   while t.next(last) != 0 {
     last = t.next(last)
-    if t.kind(id) == yaml_parse.SEQUENCE or t.next(last) != 0 {
+    if t.kind(id) == parse.SEQUENCE or t.next(last) != 0 {
       entry = t.entry(last)
     }
   }
@@ -682,17 +682,17 @@ private fn insert_now(t: Tree, root: Int, path: String, at: Int?, v: jsonvalue.V
   let all = steps(path)
   let spot = root == 0 ? Spot(0, 0, 0) : walk(t, root, all, path)
   let missing = root == 0 or spot.taken < all.len()
-  if missing or t.kind(spot.id) == yaml_parse.SCALAR and yaml_values.meaning(t, spot.id, false) == yaml_values.NULL {
+  if missing or t.kind(spot.id) == parse.SCALAR and values.meaning(t, spot.id, false) == values.NULL {
     return set_now(t, root, path, jsonvalue.array([v]), base)
   }
   let list = spot.id
-  if t.kind(list) != yaml_parse.SEQUENCE {
-    return Invalid("`{path}` isn't a list (line {yaml_parse.line_of(t.s, t.start(list))}): only a list can take one more item")
+  if t.kind(list) != parse.SEQUENCE {
+    return Invalid("`{path}` isn't a list (line {parse.line_of(t.s, t.start(list))}): only a list can take one more item")
   }
 
   let before = item_at(t, list, at, path)
   if is_flow(t, list) {
-    let text = yaml_write.flow(v, o)
+    let text = write.flow(v, o)
     if before == 0 {
       return add_flow(t, list, text)
     }
@@ -700,7 +700,7 @@ private fn insert_now(t: Tree, root: Int, path: String, at: Int?, v: jsonvalue.V
   }
 
   let col = column(t, list)
-  let rows = indented(yaml_write.document(jsonvalue.array([v]), o), col)
+  let rows = indented(write.document(jsonvalue.array([v]), o), col)
   if before == 0 {
     return add_rows(t, list, rows)
   }
@@ -718,7 +718,7 @@ private fn item_at(t: Tree, list: Int, at: Int?, path: String) -> Int! {
   let n = count(t, list)
   let i = at ?? n
   if i < 0 or i > n {
-    return NotFound("`{path}` has {yaml_parse.plural(n, "item")}: a new one goes at 0 to {n}, not at {i}")
+    return NotFound("`{path}` has {parse.plural(n, "item")}: a new one goes at 0 to {n}, not at {i}")
   }
   item(t, list, i)
 }
@@ -737,7 +737,7 @@ private fn rows_end(t: Tree, list: Int, first: Int, id: Int) -> Int {
   var end = next_row(s, t.end(id))
   var row = end
   while row < s.len() {
-    let text = yaml_parse.past_blanks(s, s.len(), row)
+    let text = parse.past_blanks(s, s.len(), row)
     let empty = text >= s.len() or s.byte(text) == 10
     if not empty and (s.byte(text) != 35 or text - row <= col) {
       return end
@@ -753,8 +753,8 @@ private fn takes_rows(t: Tree, id: Int) -> Bool {
   var c = id
   while c != 0 {
     let from = t.start(c)
-    if t.kind(c) == yaml_parse.SCALAR {
-      return t.style(c) >= yaml_parse.LITERAL and t.s.slice(from, row_end(t.s, from)).split(" ")[0].contains("+")
+    if t.kind(c) == parse.SCALAR {
+      return t.style(c) >= parse.LITERAL and t.s.slice(from, row_end(t.s, from)).split(" ")[0].contains("+")
     }
     c = t.child(c)
     while c != 0 and t.next(c) != 0 {
@@ -771,7 +771,7 @@ fn remove(t: Tree, root: Int, path: String, base: Style) -> String! {
     return Invalid("the whole document can't be removed: set it to something else")
   }
 
-  let is_map = t.kind(list) == yaml_parse.MAPPING
+  let is_map = t.kind(list) == parse.MAPPING
   let id = spot.id
   let first = is_map ? key_of(t, list, id) : id
   let entry = t.entry(first)
@@ -781,7 +781,7 @@ fn remove(t: Tree, root: Int, path: String, base: Style) -> String! {
   // The last one of a list or a mapping leaves it empty, not null.
   if t.child(list) == first and next == 0 {
     if is_flow(t, list) {
-      let pair = t.style(list) == yaml_parse.PAIR
+      let pair = t.style(list) == parse.PAIR
       return cut(s, entry, pair ? t.end(id) : t.end(list) - 1, pair ? "\{\}" : "")
     }
     let above = parent_of(t, root, list)
@@ -792,7 +792,7 @@ fn remove(t: Tree, root: Int, path: String, base: Style) -> String! {
   if is_flow(t, list) {
     if next != 0 {
       // `...` at the start of a row would end the document.
-      let marks = entry == row_start(s, entry) and yaml_parse.marks_document(s, s.len(), t.entry(next))
+      let marks = entry == row_start(s, entry) and parse.marks_document(s, s.len(), t.entry(next))
       return cut(s, entry, t.entry(next), marks ? " " : "")
     }
     return cut(s, t.end(node_before(t, list, first)), t.end(id), "")
@@ -824,7 +824,7 @@ private fn node_before(t: Tree, list: Int, id: Int) -> Int {
 
 // The list or mapping that `id` is in, 0 for a document's own value.
 private fn parent_of(t: Tree, from: Int, id: Int) -> Int {
-  if from == id or t.kind(from) == yaml_parse.ALIAS {
+  if from == id or t.kind(from) == parse.ALIAS {
     return 0
   }
   var c = t.child(from)
@@ -844,7 +844,7 @@ private fn parent_of(t: Tree, from: Int, id: Int) -> Int {
 fn rename(t: Tree, root: Int, path: String, name: String, base: Style) -> String! {
   let spot = walk_all(t, root, path)
   let map = spot.parent
-  if map == 0 or t.kind(map) != yaml_parse.MAPPING {
+  if map == 0 or t.kind(map) != parse.MAPPING {
     return Invalid("`{path}` isn't a key of a mapping: only a key can be renamed")
   }
   if own(t, map, name) != 0 {
@@ -852,11 +852,11 @@ fn rename(t: Tree, root: Int, path: String, name: String, base: Style) -> String
   }
   let key = key_of(t, map, spot.id)
   var o = base
-  if t.style(key) == yaml_parse.DOUBLE or t.style(key) == yaml_parse.SINGLE {
+  if t.style(key) == parse.DOUBLE or t.style(key) == parse.SINGLE {
     o.quote_all = true
-    o.quote = t.style(key) == yaml_parse.SINGLE ? "single" : "double"
+    o.quote = t.style(key) == parse.SINGLE ? "single" : "double"
   }
-  cut(t.s, t.start(key), t.end(key), yaml_write.key_text(name, o, is_flow(t, map)))
+  cut(t.s, t.start(key), t.end(key), write.key_text(name, o, is_flow(t, map)))
 }
 
 // ================================================================ comments
@@ -864,10 +864,10 @@ fn rename(t: Tree, root: Int, path: String, name: String, base: Style) -> String
 // The start of the comments right above the row of `at`, indented as it is.
 private fn comments_start(s: String, at: Int) -> Int {
   var row = row_start(s, at)
-  let col = yaml_parse.spaces_from(s, s.len(), row)
+  let col = parse.spaces_from(s, s.len(), row)
   while row > 0 {
     let above = row_start(s, row - 1)
-    if yaml_parse.spaces_from(s, s.len(), above) != col or s.byte(above + col) != 35 {
+    if parse.spaces_from(s, s.len(), above) != col or s.byte(above + col) != 35 {
       return row
     }
     row = above
@@ -881,7 +881,7 @@ private fn own_row(t: Tree, id: Int, parent: Int) -> Int {
   if parent == 0 {
     return row_start(t.s, t.whole_start(id))
   }
-  let entry = t.kind(parent) == yaml_parse.MAPPING ? t.entry(key_of(t, parent, id)) : t.entry(id)
+  let entry = t.kind(parent) == parse.MAPPING ? t.entry(key_of(t, parent, id)) : t.entry(id)
   is_flow(t, parent) and not starts_row(t.s, entry) ? -1 : row_start(t.s, entry)
 }
 
@@ -909,15 +909,15 @@ private fn bare_comment(line: String) -> String {
 private fn beside_at(t: Tree, id: Int, parent: Int) -> Int {
   let s = t.s
   var at = t.end(id)
-  if t.kind(id) == yaml_parse.SCALAR and (t.style(id) == yaml_parse.LITERAL or t.style(id) == yaml_parse.FOLDED) {
+  if t.kind(id) == parse.SCALAR and (t.style(id) == parse.LITERAL or t.style(id) == parse.FOLDED) {
     at = header_end(s, t.start(id))
-  } else if (t.kind(id) == yaml_parse.MAPPING or t.kind(id) == yaml_parse.SEQUENCE) and t.style(id) == yaml_parse.BLOCK {
+  } else if (t.kind(id) == parse.MAPPING or t.kind(id) == parse.SEQUENCE) and t.style(id) == parse.BLOCK {
     if parent == 0 or not is_below(t, id) {
       return -1
     }
     at = value_start(t, id)
   }
-  let after = yaml_parse.past_blanks(s, s.len(), at)
+  let after = parse.past_blanks(s, s.len(), at)
   if is_flow(t, parent) and after < s.len() and s.byte(after) == 44 {
     at = after + 1
   }
@@ -956,7 +956,7 @@ fn set_above(t: Tree, root: Int, path: String, comment: String) -> String! {
   let from = comments_start(t.s, row)
   var rows = ""
   if comment != "" {
-    let before = " ".repeat(yaml_parse.spaces_from(t.s, t.s.len(), row))
+    let before = " ".repeat(parse.spaces_from(t.s, t.s.len(), row))
     var lines: List[String] = []
     for line in comment.split("\n") {
       lines.push(line == "" ? "{before}#\n" : "{before}# {line}\n")

@@ -4,7 +4,7 @@
 */
 
 import yaml
-import yaml_parse
+import reading.parse
 
 type Wrong {
   yaml: String
@@ -13,7 +13,7 @@ type Wrong {
 
 // A control character: U+0007.
 fn bell() -> String {
-  yaml_parse.char(7)
+  parse.char(7)
 }
 
 private fn mistakes() -> List[Wrong] {
@@ -140,13 +140,13 @@ fn test_escapes() -> ! {
   let all = "\"\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\0\\x41\\u00e9\\U0001F600\\uD83D\\uDE00\\\n   x\""
   var wanted = ""
   for code in [7, 8, 9, 10, 11, 12, 13, 27, 32, 34, 47, 92, 0x85, 0xA0, 0x2028, 0x2029, 0, 65, 0xE9, 0x1F600, 0x1F600, 120] {
-    wanted += yaml_parse.char(code)
+    wanted += parse.char(code)
   }
   assert_eq(yaml.parse(all).as_string() ?? "", wanted)
 }
 
 fn test_a_byte_order_mark_is_skipped() -> ! {
-  let mark = yaml_parse.char(0xFEFF)
+  let mark = parse.char(0xFEFF)
   assert_eq(yaml.to_json("{mark}a: 1\n"), '{"a":1}')
   assert_eq(yaml.to_json("{mark}"), "null")
   assert_eq(yaml.parse_all("a\n...\n{mark}b\n").len(), 2)
