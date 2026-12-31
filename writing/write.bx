@@ -313,7 +313,8 @@ fn is_plain(s: String, in_flow: Bool, old_readers: Bool) -> Bool {
       return false
     }
   }
-  if values.plain_meaning(s, 0, n, old_readers) != values.TEXT {
+  // `08` is a text to old readers and a number to today's: both have to agree.
+  if values.plain_meaning(s, 0, n, false) != values.TEXT or old_readers and values.plain_meaning(s, 0, n, true) != values.TEXT {
     return false
   }
   not old_readers or not is_old(s)

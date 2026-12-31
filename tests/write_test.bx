@@ -131,6 +131,21 @@ fn test_quotes_only_when_needed() -> ! {
   }
 }
 
+// To old readers `08` is a text, and to today's it's the number 8: it was written
+// without quotes, and came back as a number. Found by the package proptest.
+fn test_numbers_of_today_that_were_texts() -> ! {
+  for old_readers in [true, false] {
+    let o = yaml.WriteOptions(old_readers: old_readers)
+    for s in ["08", "09", "008", "089", "-08", "+09", "08.5", "09e1", "0o8", "0b2", "07"] {
+      let out = write(json.encode([s]), o)
+      let back: List[String] = yaml.decode(out)
+      assert_eq(back, [s])
+      let plain = yaml.parse(out)
+      assert_eq(plain.encode(), json.encode([s]))
+    }
+  }
+}
+
 fn test_words_of_old_readers() -> ! {
   let o = yaml.WriteOptions(old_readers: false)
   assert_eq(write('["no","1:30","2026-12-27","0644","1.0","true"]', o), "- no\n- 1:30\n- 2026-12-27\n- \"0644\"\n- \"1.0\"\n- \"true\"\n")
