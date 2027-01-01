@@ -115,6 +115,8 @@ let v = yaml.parse("city: Montreal\ntaxes: \{gst: 5, qst: 9.975}\n")
 | `yaml.valid(text)` | Whether it's YAML |
 | `yaml.text_of(bytes)` | The text of a file in UTF-8, UTF-16 or UTF-32, to give to any function here |
 
+The body of a web request may hold bytes that aren't UTF-8: reading it fails with `Invalid`.
+
 Numbers keep the text they were written with, so a 30-digit number loses nothing. Keys keep their order.
 
 ## Looking at parts of a file

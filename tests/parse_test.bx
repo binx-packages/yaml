@@ -3,6 +3,7 @@
   right texts are in suite_test.bx, the official YAML test suite.
 */
 
+import http
 import yaml
 import reading.parse
 
@@ -155,4 +156,18 @@ fn test_a_byte_order_mark_is_skipped() -> ! {
 fn test_every_line_break() -> ! {
   assert_eq(yaml.to_json("a: 1\r\nb: |\r\n  x\r\n  y\r\n"), '{"a":1,"b":"x\\ny\\n"}')
   assert_eq(yaml.to_json("a: 1\rb: 2\r"), '{"a":1,"b":2}')
+}
+
+// A visitor's body may hold bytes that aren't text. None stops the program.
+fn test_a_body_that_is_not_text() {
+  for broken in [[195], [128], [255], [0xC3, 0x28]] {
+    let bad = http.bytes(Bytes.from_list(broken) ?? "".to_bytes(), "").body
+    for text in ["[" + bad + "]", "a: 1\n" + bad, bad] {
+      assert(not yaml.valid(text))
+      match yaml.to_json(text) {
+        ok(_) -> panic("read")
+        err(e) -> assert(e.message.contains("UTF-8"), e.message)
+      }
+    }
+  }
 }

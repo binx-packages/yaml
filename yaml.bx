@@ -159,6 +159,11 @@ private fn style(o: WriteOptions) -> write.Style {
 
 // The nodes of a text. Line breaks written as \r\n or \r count as \n.
 private fn read(text: String, o: Options) -> parse.Tree! {
+  // A visitor's body may hold bytes that aren't text: cutting it would stop the program.
+  match text.to_bytes().to_string() {
+    some(_) -> {}
+    none -> return Invalid("the text isn't UTF-8: `text_of` reads a file's bytes in UTF-16 and UTF-32 too")
+  }
   let s = text.contains("\r") ? text.replace("\r\n", "\n").replace("\r", "\n") : text
   parse.read(s, parse.Limits(o.max_size, o.max_depth))
 }

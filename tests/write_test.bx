@@ -192,3 +192,13 @@ fn test_json_text() {
     err(_) -> {}
   }
 }
+
+// Two characters that YAML 1.2 doesn't count as printable: libyaml (Ruby, Python) refuses
+// a whole text with one. Escaped, every reader takes it.
+fn test_characters_that_older_readers_refuse() -> ! {
+  assert_eq(yaml.encode({"a": "x\u{ffff}", "b": "y\u{fffe}z"}), "a: \"x\\uFFFF\"\nb: \"y\\uFFFEz\"\n")
+  for s in ["x\u{ffff}", "\u{fffe}", "\u{fffd}", "\u{feff}", "\u{ffbf}"] {
+    let back: Map[String, String] = yaml.decode(yaml.encode({"a": s}))
+    assert_eq(back["a"] ?? "", s)
+  }
+}
