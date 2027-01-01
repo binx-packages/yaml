@@ -100,7 +100,7 @@ A field can be a `String`, `Int`, `Float`, `Decimal`, `Bool`, `time.Time`, a `Li
 For a file whose shape you don't know. The result is a [`jsonvalue.Value`](https://github.com/binx-packages/jsonvalue): add that package too if you name its types.
 
 ```binx
-let v = yaml.parse("city: Montreal\ntaxes: {gst: 5, qst: 9.975}\n")
+let v = yaml.parse("city: Montreal\ntaxes: \{gst: 5, qst: 9.975}\n")
 (v.path("taxes.qst") ?? jsonvalue.Null).as_float() ?? 0.0    // 9.975
 ```
 
